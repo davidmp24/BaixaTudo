@@ -1,0 +1,518 @@
+package com.baixatube.app.ui.screens
+
+import android.content.Intent
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.FileProvider
+import androidx.media3.common.MediaItem
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import com.baixatube.app.ui.StickerUiState
+import com.baixatube.app.ui.theme.AccentTeal
+import com.baixatube.app.ui.theme.PrimaryRed
+import kotlinx.coroutines.delay
+import java.io.File
+
+@Composable
+fun StickerScreen(
+    uiState: StickerUiState,
+    onPickVideo: (Uri, String) -> Unit,
+    onStartChange: (Long) -> Unit,
+    onClipDurationChange: (Long) -> Unit,
+    onZoomScaleChange: (Float, Float) -> Unit,
+    onPanWindow: (Long) -> Unit,
+    onToggleAudio: () -> Unit,
+    onToggleCropSquare: () -> Unit,
+    onGenerateSticker: () -> Unit
+) {
+    val context = LocalContext.current
+    val videoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            onPickVideo(uri, uri.lastPathSegment ?: "video_figurinha")
+        }
+    }
+
+    val previewPlayer = remember(context) {
+        ExoPlayer.Builder(context).build()
+    }
+
+    DisposableEffect(previewPlayer) {
+        onDispose { previewPlayer.release() }
+    }
+
+    LaunchedEffect(uiState.sourceFile) {
+        val file = uiState.sourceFile
+        if (file != null && file.exists()) {
+            previewPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(file)))
+            previewPlayer.prepare()
+            previewPlayer.playWhenReady = true
+        } else {
+            previewPlayer.stop()
+        }
+    }
+
+    LaunchedEffect(uiState.withAudio) {
+        previewPlayer.volume = if (uiState.withAudio) 1f else 0f
+    }
+
+    LaunchedEffect(uiState.sourceFile, uiState.startMs, uiState.clipDurationMs) {
+        val file = uiState.sourceFile ?: return@LaunchedEffect
+        if (!file.exists()) return@LaunchedEffect
+        val endMs = uiState.startMs + uiState.clipDurationMs
+        previewPlayer.seekTo(uiState.startMs)
+        while (true) {
+            val pos = previewPlayer.currentPosition
+            if (pos >= endMs || pos < uiState.startMs) {
+                previewPlayer.seekTo(uiState.startMs)
+            }
+            delay(80L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = "Criador de Figurinhas (WhatsApp)",
+            style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold
+        )
+        Text(
+            text = "Selecione até 4 segundos da cena com zoom, áudio opcional e envie para o WhatsApp",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+
+        OutlinedButton(
+            onClick = { videoPicker.launch(arrayOf("video/*")) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Icon(Icons.Default.VideoFile, contentDescription = null)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (uiState.sourceTitle.isBlank()) "Selecionar Vídeo do Celular"
+                else "Trocar Vídeo (${uiState.sourceTitle})",
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+
+        if (uiState.isLoadingVideo) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(24.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(8.dp))
+                    Text("Extraindo quadros da cena...", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        } else if (uiState.sourceFile != null) {
+            // Prévia 1:1 da cena selecionada
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(210.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color.Black)
+                        .border(2.dp, AccentTeal.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                player = previewPlayer
+                                useController = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    Text(
+                        text = if (uiState.withAudio) "COM ÁUDIO" else "SEM ÁUDIO",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color.White,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(8.dp)
+                            .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            val viewStart = uiState.viewStartMs.coerceIn(0L, uiState.durationMs)
+            val viewEnd = uiState.viewEndMs.coerceIn((viewStart + 1000L).coerceAtMost(uiState.durationMs), uiState.durationMs)
+
+            // Ilha de Edição de Quadros
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            FilledTonalIconButton(
+                                onClick = { onZoomScaleChange(uiState.zoomLevel / 2f, 0.5f) },
+                                enabled = uiState.zoomLevel > 1f,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Default.ZoomOut, contentDescription = "Diminuir zoom", modifier = Modifier.size(18.dp))
+                            }
+                            Text(
+                                text = "Zoom ${uiState.zoomLevel.toInt()}x",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AccentTeal
+                            )
+                            FilledTonalIconButton(
+                                onClick = { onZoomScaleChange(uiState.zoomLevel * 2f, 0.5f) },
+                                enabled = uiState.zoomLevel < 16f,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Default.ZoomIn, contentDescription = "Aumentar zoom", modifier = Modifier.size(18.dp))
+                            }
+                        }
+
+                        Text(
+                            text = "${formatMs(uiState.startMs)} → ${formatMs(uiState.startMs + uiState.clipDurationMs)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = PrimaryRed,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+
+                    val currentZoom by rememberUpdatedState(uiState.zoomLevel)
+                    val currentViewStart by rememberUpdatedState(viewStart)
+                    val currentViewEnd by rememberUpdatedState(viewEnd)
+                    val currentClipDur by rememberUpdatedState(uiState.clipDurationMs)
+
+                    // Filmstrip interativa com pinça (zoom) + arraste + toque
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(68.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF10121A))
+                            .pointerInput(uiState.durationMs) {
+                                detectTapGestures { offset ->
+                                    val span = (currentViewEnd - currentViewStart).coerceAtLeast(1L)
+                                    val ratio = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    val tappedMs = currentViewStart + (span * ratio).toLong()
+                                    onStartChange(tappedMs - currentClipDur / 2L)
+                                }
+                            }
+                            .pointerInput(uiState.durationMs) {
+                                detectTransformGestures { centroid, pan, zoom, _ ->
+                                    val span = (currentViewEnd - currentViewStart).coerceAtLeast(1L)
+                                    if (zoom != 1f) {
+                                        val focusRatio = (centroid.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                        onZoomScaleChange(currentZoom * zoom, focusRatio)
+                                    }
+                                    if (pan.x != 0f && size.width > 0) {
+                                        val deltaMs = ((-pan.x / size.width.toFloat()) * span).toLong()
+                                        if (currentZoom > 1.02f) {
+                                            onPanWindow(deltaMs)
+                                        } else {
+                                            onStartChange(uiState.startMs - deltaMs)
+                                        }
+                                    }
+                                }
+                            }
+                    ) {
+                        if (uiState.frames.isNotEmpty() && uiState.durationMs > 0L) {
+                            val totalFrames = uiState.frames.size
+                            val sIdx = ((viewStart.toFloat() / uiState.durationMs) * totalFrames).toInt().coerceIn(0, totalFrames - 1)
+                            val eIdx = ((viewEnd.toFloat() / uiState.durationMs) * totalFrames).toInt().coerceIn(sIdx + 1, totalFrames)
+                            Row(modifier = Modifier.fillMaxSize()) {
+                                uiState.frames.subList(sIdx, eIdx).forEach { bmp ->
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = null,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                    )
+                                }
+                            }
+                        }
+
+                        Canvas(modifier = Modifier.fillMaxSize()) {
+                            val span = (viewEnd - viewStart).coerceAtLeast(1L).toFloat()
+                            val selStartRatio = ((uiState.startMs - viewStart).toFloat() / span).coerceIn(0f, 1f)
+                            val selEndRatio = (((uiState.startMs + uiState.clipDurationMs) - viewStart).toFloat() / span).coerceIn(0f, 1f)
+                            val leftX = size.width * selStartRatio
+                            val rightX = size.width * selEndRatio
+                            if (rightX > leftX) {
+                                drawRect(
+                                    color = PrimaryRed.copy(alpha = 0.22f),
+                                    topLeft = Offset(leftX, 0f),
+                                    size = Size(rightX - leftX, size.height)
+                                )
+                                drawRect(
+                                    color = AccentTeal,
+                                    topLeft = Offset(leftX, 0f),
+                                    size = Size(rightX - leftX, size.height),
+                                    style = Stroke(width = 4f)
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Pinça para zoom • Arraste para mover • Toque para escolher a cena",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    val maxStart = (uiState.durationMs - uiState.clipDurationMs).coerceAtLeast(1L)
+                    Slider(
+                        value = uiState.startMs.toFloat().coerceIn(0f, maxStart.toFloat()),
+                        onValueChange = { onStartChange(it.toLong()) },
+                        valueRange = 0f..maxStart.toFloat()
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { onStartChange(uiState.startMs - 500L) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp)
+                        ) { Text("-0.5s", style = MaterialTheme.typography.labelSmall) }
+                        FilledTonalButton(
+                            onClick = { onStartChange(uiState.startMs + 500L) },
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 8.dp)
+                        ) { Text("+0.5s", style = MaterialTheme.typography.labelSmall) }
+                        listOf(2000L, 3000L, 4000L).forEach { dur ->
+                            FilterChip(
+                                selected = uiState.clipDurationMs == dur,
+                                onClick = { onClipDurationChange(dur) },
+                                label = { Text("${dur / 1000}s") }
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = uiState.withAudio,
+                            onClick = onToggleAudio,
+                            label = { Text("Figurinha com Áudio") }
+                        )
+                        FilterChip(
+                            selected = uiState.cropSquare,
+                            onClick = onToggleCropSquare,
+                            label = { Text("Recorte 1:1") }
+                        )
+                    }
+
+                    Button(
+                        onClick = onGenerateSticker,
+                        enabled = !uiState.isGenerating,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        if (uiState.isGenerating) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = Color.White
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("Criando figurinha...")
+                        } else {
+                            Icon(Icons.Default.AutoAwesome, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Criar Figurinha")
+                        }
+                    }
+                }
+            }
+
+            uiState.generatedStickerFile?.let { stickerFile ->
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = AccentTeal.copy(alpha = 0.14f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "Figurinha pronta para o WhatsApp!",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = AccentTeal
+                        )
+                        Text(
+                            text = "${stickerFile.name} • ${(stickerFile.length() / 1024)} KB",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    shareStickerToWhatsApp(context, stickerFile, uiState.generatedStickerMime, directWhatsApp = true)
+                                },
+                                modifier = Modifier.weight(1.3f),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.Black)
+                            ) {
+                                Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Enviar ao WhatsApp", fontWeight = FontWeight.SemiBold)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    shareStickerToWhatsApp(context, stickerFile, uiState.generatedStickerMime, directWhatsApp = false)
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Outros")
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(20.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        Icons.Default.AutoAwesome,
+                        contentDescription = null,
+                        tint = AccentTeal,
+                        modifier = Modifier.size(42.dp)
+                    )
+                    Text(
+                        "Nenhum vídeo selecionado",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        "Escolha um vídeo acima ou toque em \"Figurinha\" em qualquer vídeo da sua Biblioteca.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        uiState.errorMessage?.let { err ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = PrimaryRed.copy(alpha = 0.16f)),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(err, color = PrimaryRed, modifier = Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+private fun shareStickerToWhatsApp(
+    context: android.content.Context,
+    file: File,
+    mimeType: String,
+    directWhatsApp: Boolean
+) {
+    val uri = FileProvider.getUriForFile(
+        context,
+        "${context.packageName}.fileprovider",
+        file
+    )
+    if (directWhatsApp) {
+        val waIntent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            setPackage("com.whatsapp")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val launched = runCatching { context.startActivity(waIntent) }.isSuccess
+        if (launched) return
+    }
+    val chooser = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    runCatching {
+        context.startActivity(Intent.createChooser(chooser, "Enviar figurinha"))
+    }
+}
