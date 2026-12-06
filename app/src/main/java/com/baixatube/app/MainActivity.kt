@@ -105,7 +105,20 @@ class MainActivity : ComponentActivity() {
                                 onOpenCutter = { path, title ->
                                     viewModel.loadAudioForCutter(path, title)
                                     selectedTab = AppTab.CUTTER
-                                }
+                                },
+                                onOpenInAppBrowser = viewModel::openInAppBrowser,
+                                onCloseInAppBrowser = viewModel::closeInAppBrowser,
+                                onSyncBrowserCookies = viewModel::syncBrowserCookies,
+                                onDownloadSniffedMedia = { media ->
+                                    viewModel.startDirectCapturedDownload(
+                                        pageUrl = media.pageUrl,
+                                        mediaUrl = media.mediaUrl,
+                                        title = media.title,
+                                        thumbnailUrl = media.thumbnailUrl
+                                    )
+                                },
+                                onExtractFromBrowserPage = viewModel::extractFromBrowserPage,
+                                onClearBrowserSessions = viewModel::clearBrowserSessions
                             )
 
                             AppTab.CUTTER -> CutterScreen(
@@ -138,7 +151,6 @@ class MainActivity : ComponentActivity() {
                                 onClipDurationChange = viewModel::setStickerClipDuration,
                                 onZoomScaleChange = viewModel::setStickerZoomScale,
                                 onPanWindow = viewModel::panStickerViewWindow,
-                                onToggleAudio = viewModel::toggleStickerAudio,
                                 onToggleCropSquare = viewModel::toggleStickerCropSquare,
                                 onGenerateSticker = viewModel::generateSticker
                             )

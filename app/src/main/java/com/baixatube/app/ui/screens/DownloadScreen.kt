@@ -39,9 +39,26 @@ fun DownloadScreen(
     onCancelDownload: (DownloadEntity) -> Unit,
     onAcceptClipboard: () -> Unit,
     onDismissClipboard: () -> Unit,
-    onOpenCutter: (String, String) -> Unit
+    onOpenCutter: (String, String) -> Unit,
+    onOpenInAppBrowser: (String?) -> Unit,
+    onCloseInAppBrowser: () -> Unit,
+    onSyncBrowserCookies: () -> Unit,
+    onDownloadSniffedMedia: (SniffedMedia) -> Unit,
+    onExtractFromBrowserPage: (String) -> Unit,
+    onClearBrowserSessions: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
+
+    uiState.browserInitialUrl?.let { initialUrl ->
+        InAppBrowserDialog(
+            initialUrl = initialUrl,
+            userAgent = uiState.browserUserAgent,
+            onSyncCookies = onSyncBrowserCookies,
+            onDownloadSniffedMedia = onDownloadSniffedMedia,
+            onExtractCurrentPage = onExtractFromBrowserPage,
+            onDismiss = onCloseInAppBrowser
+        )
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -51,16 +68,66 @@ fun DownloadScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Text(
-                text = "Baixar Vídeo + Converter MP3",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold
-            )
-            Text(
-                text = "YouTube, Instagram, TikTok, Facebook, Kwai, X e +1000 sites",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Baixar Vídeo + Converter MP3",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "YouTube, Instagram, TikTok, Facebook, Kwai, X e +1000 sites",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AssistChip(
+                    onClick = { onOpenInAppBrowser(null) },
+                    shape = RoundedCornerShape(12.dp),
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Public,
+                            contentDescription = null,
+                            tint = AccentTeal,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    label = {
+                        val connectedText = if (uiState.connectedNetworks.isNotEmpty()) {
+                            "Navegador (${uiState.connectedNetworks.joinToString(", ")})"
+                        } else {
+                            "Abrir Navegador / Login Redes"
+                        }
+                        Text(
+                            text = connectedText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (uiState.connectedNetworks.isNotEmpty()) AccentTeal else MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                )
+
+                if (uiState.connectedNetworks.isNotEmpty()) {
+                    TextButton(
+                        onClick = onClearBrowserSessions,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text("Sair", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
         }
 
         item {
@@ -201,12 +268,31 @@ fun DownloadScreen(
                     colors = CardDefaults.cardColors(containerColor = PrimaryRed.copy(alpha = 0.16f)),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text(
-                        text = error,
-                        color = PrimaryRed,
-                        style = MaterialTheme.typography.bodySmall,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = error,
+                            color = PrimaryRed,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Button(
+                            onClick = { onOpenInAppBrowser(uiState.urlInput) },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Public,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("Abrir no Navegador (Login / Capturar)")
+                        }
+                    }
                 }
             }
         }

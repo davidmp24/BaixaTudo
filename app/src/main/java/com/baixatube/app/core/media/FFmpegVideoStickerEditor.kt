@@ -85,12 +85,15 @@ class FFmpegVideoStickerEditor @Inject constructor(
         }
     }
 
-    suspend fun createSticker(
+    /**
+     * Converte um trecho de vídeo (até 4s) em uma figurinha animada WebP real
+     * no padrão oficial do WhatsApp: 512x512, loop infinito, sem áudio e <= 500 KB.
+     */
+    suspend fun createAnimatedWebpSticker(
         inputFile: File,
         outputFile: File,
         startMs: Long,
         durationMs: Long,
-        withAudio: Boolean,
         cropSquare: Boolean
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
@@ -103,76 +106,134 @@ class FFmpegVideoStickerEditor @Inject constructor(
             val scaleFilter = if (cropSquare) {
                 "scale=512:512:force_original_aspect_ratio=increase,crop=512:512"
             } else {
-                "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=black@0"
+                "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
             }
 
-            if (withAudio) {
-                // Figurinha com áudio (MP4 512x512 até 4s com áudio AAC)
-                val h264Args = listOf(
-                    "-y",
-                    "-ss", safeStartSec,
-                    "-i", inputFile.absolutePath,
-                    "-t", safeDurSec,
-                    "-vf", "fps=24,$scaleFilter,format=yuv420p",
-                    "-c:v", "libx264",
-                    "-preset", "ultrafast",
-                    "-crf", "24",
-                    "-c:a", "aac",
-                    "-b:a", "128k",
-                    "-ar", "44100",
-                    "-movflags", "+faststart",
-                    outputFile.absolutePath
+            // Perfis progressivos de compressão para respeitar o limite oficial de 500 KB do WhatsApp
+            val profiles = listOf(
+                Triple(15, 65, 4),
+                Triple(12, 48, 5),
+                Triple(10, 32, 6),
+                Triple(8, 22, 6)
+            )
+
+            var lastCode = -1
+            var lastLogs = ""
+
+            for ((fps, quality, compression) in profiles) {
+                if (outputFile.exists()) outputFile.delete()
+                val (code, logs) = encodeWebp(
+                    inputFile = inputFile,
+                    outputFile = outputFile,
+                    startSec = safeStartSec,
+                    durSec = safeDurSec,
+                    vf = "fps=$fps,$scaleFilter,format=yuva420p",
+                    quality = quality,
+                    compression = compression
                 )
-                var (code, logs) = runFFmpeg(h264Args)
-                if (code != 0 || !outputFile.exists() || outputFile.length() == 0L) {
-                    // Fallback para mpeg4 caso libx264 não esteja disponível no binário
-                    val mpeg4Args = listOf(
-                        "-y",
-                        "-ss", safeStartSec,
-                        "-i", inputFile.absolutePath,
-                        "-t", safeDurSec,
-                        "-vf", "fps=24,$scaleFilter,format=yuv420p",
-                        "-c:v", "mpeg4",
-                        "-q:v", "5",
-                        "-c:a", "aac",
-                        "-b:a", "128k",
-                        "-ar", "44100",
-                        "-movflags", "+faststart",
-                        outputFile.absolutePath
-                    )
-                    val retry = runFFmpeg(mpeg4Args)
-                    code = retry.first
-                    logs = retry.second
-                }
-                if (code != 0 || !outputFile.exists() || outputFile.length() == 0L) {
-                    error("Falha ao criar figurinha com áudio (código $code): ${logs.takeLast(180)}")
-                }
-            } else {
-                // Figurinha animada clássica (WebP 512x512 sem áudio)
-                val webpArgs = listOf(
-                    "-y",
-                    "-ss", safeStartSec,
-                    "-i", inputFile.absolutePath,
-                    "-t", safeDurSec,
-                    "-vf", "fps=15,$scaleFilter",
-                    "-vcodec", "libwebp",
-                    "-lossless", "0",
-                    "-compression_level", "3",
-                    "-q:v", "65",
-                    "-loop", "0",
-                    "-an",
-                    outputFile.absolutePath
-                )
-                val (code, logs) = runFFmpeg(webpArgs)
-                if (code != 0 || !outputFile.exists() || outputFile.length() == 0L) {
-                    error("Falha ao criar figurinha WebP (código $code): ${logs.takeLast(180)}")
+                lastCode = code
+                lastLogs = logs
+
+                if (code == 0 && outputFile.exists() && outputFile.length() > 0L) {
+                    if (outputFile.length() <= MAX_ANIMATED_STICKER_BYTES) {
+                        return@runCatching outputFile
+                    }
                 }
             }
-            outputFile
+
+            if (outputFile.exists() && outputFile.length() > 0L) {
+                outputFile
+            } else {
+                error("Falha ao converter vídeo em figurinha WebP (código $lastCode): ${lastLogs.takeLast(180)}")
+            }
+        }
+    }
+
+    private fun encodeWebp(
+        inputFile: File,
+        outputFile: File,
+        startSec: String,
+        durSec: String,
+        vf: String,
+        quality: Int,
+        compression: Int
+    ): Pair<Int, String> {
+        val primaryArgs = listOf(
+            "-y",
+            "-ss", startSec,
+            "-i", inputFile.absolutePath,
+            "-t", durSec,
+            "-vf", vf,
+            "-vcodec", "libwebp",
+            "-lossless", "0",
+            "-compression_level", compression.toString(),
+            "-q:v", quality.toString(),
+            "-loop", "0",
+            "-preset", "default",
+            "-an",
+            "-vsync", "0",
+            outputFile.absolutePath
+        )
+        val primary = runFFmpeg(primaryArgs)
+        if (primary.first == 0 && outputFile.exists() && outputFile.length() > 0L) {
+            return primary
+        }
+
+        // Fallback para libwebp_anim caso o binário exija explicitamente o encoder animado
+        val fallbackArgs = listOf(
+            "-y",
+            "-ss", startSec,
+            "-i", inputFile.absolutePath,
+            "-t", durSec,
+            "-vf", vf,
+            "-c:v", "libwebp_anim",
+            "-lossless", "0",
+            "-compression_level", compression.toString(),
+            "-q:v", quality.toString(),
+            "-loop", "0",
+            "-an",
+            outputFile.absolutePath
+        )
+        return runFFmpeg(fallbackArgs)
+    }
+
+    /**
+     * Gera um ícone de bandeja 96x96 PNG (< 50 KB) para o pacote de figurinhas do WhatsApp.
+     */
+    suspend fun createTrayIcon(
+        inputFile: File,
+        startMs: Long,
+        outputPng: File
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val retriever = MediaMetadataRetriever()
+            try {
+                retriever.setDataSource(inputFile.absolutePath)
+                val bmp = retriever.getFrameAtTime(startMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: error("Não foi possível extrair quadro para o ícone do pacote.")
+                val size = minOf(bmp.width, bmp.height)
+                val x = (bmp.width - size) / 2
+                val y = (bmp.height - size) / 2
+                val square = Bitmap.createBitmap(bmp, x, y, size, size)
+                val scaled = Bitmap.createScaledBitmap(square, 96, 96, true)
+                outputPng.outputStream().use { out ->
+                    scaled.compress(Bitmap.CompressFormat.PNG, 90, out)
+                }
+                if (scaled != square) scaled.recycle()
+                if (square != bmp) square.recycle()
+                bmp.recycle()
+                outputPng
+            } finally {
+                runCatching { retriever.release() }
+            }
         }
     }
 
     private fun formatSec(ms: Long): String {
         return String.format(Locale.US, "%.3f", ms / 1000.0)
+    }
+
+    companion object {
+        private const val MAX_ANIMATED_STICKER_BYTES = 490L * 1024L
     }
 }

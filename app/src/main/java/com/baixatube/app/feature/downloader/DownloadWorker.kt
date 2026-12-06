@@ -51,6 +51,8 @@ class DownloadWorker @AssistedInject constructor(
         val initialAuthor = inputData.getString(KEY_AUTHOR) ?: ""
         val initialThumb = inputData.getString(KEY_THUMB) ?: ""
         val initialDuration = inputData.getLong(KEY_DURATION, 0L)
+        val directMediaUrl = inputData.getString(KEY_DIRECT_MEDIA_URL)?.takeIf { it.isNotBlank() }
+        val refererUrl = inputData.getString(KEY_REFERER_URL)?.takeIf { it.isNotBlank() }
 
         if (taskId <= 0L) return@withContext Result.failure()
 
@@ -65,7 +67,7 @@ class DownloadWorker @AssistedInject constructor(
             downloadDao.updateProgress(taskId, DownloadStatus.EXTRACTING, 5)
             val cleanUrl = extractorRepository.normalizeAndResolveUrl(url)
 
-            val metaResult = if (initialTitle == "Baixando mídia..." || initialThumb.isBlank()) {
+            val metaResult = if (directMediaUrl == null && (initialTitle == "Baixando mídia..." || initialThumb.isBlank())) {
                 extractorRepository.fetchMediaInfo(cleanUrl).getOrNull()
             } else null
 
@@ -83,37 +85,14 @@ class DownloadWorker @AssistedInject constructor(
                     downloadDao.updateProgress(taskId, DownloadStatus.CONVERTING_MP3, 15)
                     setForeground(createForegroundInfo(notifId, title, 15, "Baixando e convertendo MP3..."))
 
-                    val outTemplate = File(workDir, "$safeName.%(ext)s").absolutePath
-                    try {
-                        executeWithAutoUpdateRetry(
-                            requestBuilder = {
-                                YoutubeDLRequest(cleanUrl).apply {
-                                    extractorRepository.applyExtractorOptions(this, cleanUrl)
-                                    addOption("-f", "bestaudio/best")
-                                    addOption("-x")
-                                    addOption("--audio-format", "mp3")
-                                    addOption("--audio-quality", bitrateToQualityArg(mp3Bitrate))
-                                    addOption("--embed-thumbnail")
-                                    addOption("--add-metadata")
-                                    addOption("-o", outTemplate)
-                                }
-                            },
+                    if (directMediaUrl != null) {
+                        val tempMp4 = downloadSniffedMedia(
+                            mediaUrl = directMediaUrl,
+                            refererUrl = refererUrl ?: cleanUrl,
+                            workDir = workDir,
+                            safeName = safeName,
                             processId = "task_$taskId"
-                        ) { progress, _, _ ->
-                            val p = progress.toInt().coerceIn(15, 95)
-                            progressScope.launch {
-                                downloadDao.updateProgress(taskId, DownloadStatus.CONVERTING_MP3, p)
-                            }
-                        }
-
-                        val mp3File = workDir.listFiles()?.firstOrNull { it.extension.equals("mp3", ignoreCase = true) }
-                            ?: error("Arquivo MP3 não foi gerado após conversão.")
-                        savedAudioPath = mediaStoreHelper.saveAudioToPublic(mp3File, safeName, "BaixaTube")
-                    } catch (ytErr: Exception) {
-                        if (isStopped || !extractorRepository.isInstagramUrl(cleanUrl)) throw ytErr
-                        val embed = extractorRepository.fetchInstagramEmbedFallback(cleanUrl) ?: throw ytErr
-                        val tempMp4 = File(workDir, "$safeName.mp4")
-                        downloadDirectFile(embed.videoUrl, tempMp4) { pct ->
+                        ) { pct ->
                             progressScope.launch {
                                 downloadDao.updateProgress(taskId, DownloadStatus.CONVERTING_MP3, (15 + pct * 0.55f).toInt())
                             }
@@ -123,10 +102,56 @@ class DownloadWorker @AssistedInject constructor(
                             videoFile = tempMp4,
                             outputMp3 = tempMp3,
                             title = title,
-                            artist = author.ifBlank { embed.author },
+                            artist = author,
                             bitrateKbps = mp3Bitrate
                         ).getOrThrow()
                         savedAudioPath = mediaStoreHelper.saveAudioToPublic(tempMp3, safeName, "BaixaTube")
+                    } else {
+                        val outTemplate = File(workDir, "$safeName.%(ext)s").absolutePath
+                        try {
+                            executeWithAutoUpdateRetry(
+                                requestBuilder = {
+                                    YoutubeDLRequest(cleanUrl).apply {
+                                        extractorRepository.applyExtractorOptions(this, cleanUrl)
+                                        addOption("-f", "bestaudio/best")
+                                        addOption("-x")
+                                        addOption("--audio-format", "mp3")
+                                        addOption("--audio-quality", bitrateToQualityArg(mp3Bitrate))
+                                        addOption("--embed-thumbnail")
+                                        addOption("--add-metadata")
+                                        addOption("-o", outTemplate)
+                                    }
+                                },
+                                processId = "task_$taskId"
+                            ) { progress, _, _ ->
+                                val p = progress.toInt().coerceIn(15, 95)
+                                progressScope.launch {
+                                    downloadDao.updateProgress(taskId, DownloadStatus.CONVERTING_MP3, p)
+                                }
+                            }
+
+                            val mp3File = workDir.listFiles()?.firstOrNull { it.extension.equals("mp3", ignoreCase = true) }
+                                ?: error("Arquivo MP3 não foi gerado após conversão.")
+                            savedAudioPath = mediaStoreHelper.saveAudioToPublic(mp3File, safeName, "BaixaTube")
+                        } catch (ytErr: Exception) {
+                            if (isStopped || !extractorRepository.isInstagramUrl(cleanUrl)) throw ytErr
+                            val embed = extractorRepository.fetchInstagramEmbedFallback(cleanUrl) ?: throw ytErr
+                            val tempMp4 = File(workDir, "$safeName.mp4")
+                            downloadDirectFile(embed.videoUrl, tempMp4, refererUrl = cleanUrl) { pct ->
+                                progressScope.launch {
+                                    downloadDao.updateProgress(taskId, DownloadStatus.CONVERTING_MP3, (15 + pct * 0.55f).toInt())
+                                }
+                            }
+                            val tempMp3 = File(workDir, "$safeName.mp3")
+                            ffmpegAudioEditor.extractMp3FromVideo(
+                                videoFile = tempMp4,
+                                outputMp3 = tempMp3,
+                                title = title,
+                                artist = author.ifBlank { embed.author },
+                                bitrateKbps = mp3Bitrate
+                            ).getOrThrow()
+                            savedAudioPath = mediaStoreHelper.saveAudioToPublic(tempMp3, safeName, "BaixaTube")
+                        }
                     }
                 }
 
@@ -134,46 +159,61 @@ class DownloadWorker @AssistedInject constructor(
                     downloadDao.updateProgress(taskId, DownloadStatus.DOWNLOADING_VIDEO, 10)
                     setForeground(createForegroundInfo(notifId, title, 10, "Baixando vídeo (${maxHeight}p)..."))
 
-                    val outTemplate = File(workDir, "$safeName.%(ext)s").absolutePath
-                    val formatSelector = "bestvideo[height<=$maxHeight][ext=mp4]+bestaudio[ext=m4a]/" +
-                        "bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
-
                     val maxVideoProgress = if (mode == DownloadMode.SIMULTANEOUS) 75 else 95
-                    val videoFile = try {
-                        executeWithAutoUpdateRetry(
-                            requestBuilder = {
-                                YoutubeDLRequest(cleanUrl).apply {
-                                    extractorRepository.applyExtractorOptions(this, cleanUrl)
-                                    addOption("-f", formatSelector)
-                                    addOption("--merge-output-format", "mp4")
-                                    addOption("--concurrent-fragments", "4")
-                                    addOption("-o", outTemplate)
-                                }
-                            },
+                    val videoFile = if (directMediaUrl != null) {
+                        downloadSniffedMedia(
+                            mediaUrl = directMediaUrl,
+                            refererUrl = refererUrl ?: cleanUrl,
+                            workDir = workDir,
+                            safeName = safeName,
                             processId = "task_$taskId"
-                        ) { progress, _, _ ->
-                            val scaled = (10 + (progress.coerceIn(0f, 100f) / 100f) * (maxVideoProgress - 10)).toInt()
-                            progressScope.launch {
-                                downloadDao.updateProgress(taskId, DownloadStatus.DOWNLOADING_VIDEO, scaled)
-                            }
-                        }
-
-                        workDir.listFiles()?.firstOrNull {
-                            it.extension.equals("mp4", ignoreCase = true) ||
-                                it.extension.equals("mkv", ignoreCase = true) ||
-                                it.extension.equals("webm", ignoreCase = true)
-                        } ?: error("Arquivo de vídeo não encontrado após o download.")
-                    } catch (ytErr: Exception) {
-                        if (isStopped || !extractorRepository.isInstagramUrl(cleanUrl)) throw ytErr
-                        val embed = extractorRepository.fetchInstagramEmbedFallback(cleanUrl) ?: throw ytErr
-                        val tempMp4 = File(workDir, "$safeName.mp4")
-                        downloadDirectFile(embed.videoUrl, tempMp4) { pct ->
+                        ) { pct ->
                             val scaled = (10 + (pct / 100f) * (maxVideoProgress - 10)).toInt()
                             progressScope.launch {
                                 downloadDao.updateProgress(taskId, DownloadStatus.DOWNLOADING_VIDEO, scaled)
                             }
                         }
-                        tempMp4
+                    } else {
+                        val outTemplate = File(workDir, "$safeName.%(ext)s").absolutePath
+                        val formatSelector = "bestvideo[height<=$maxHeight][ext=mp4]+bestaudio[ext=m4a]/" +
+                            "bestvideo[height<=$maxHeight]+bestaudio/best[height<=$maxHeight]/best"
+
+                        try {
+                            executeWithAutoUpdateRetry(
+                                requestBuilder = {
+                                    YoutubeDLRequest(cleanUrl).apply {
+                                        extractorRepository.applyExtractorOptions(this, cleanUrl)
+                                        addOption("-f", formatSelector)
+                                        addOption("--merge-output-format", "mp4")
+                                        addOption("--concurrent-fragments", "4")
+                                        addOption("-o", outTemplate)
+                                    }
+                                },
+                                processId = "task_$taskId"
+                            ) { progress, _, _ ->
+                                val scaled = (10 + (progress.coerceIn(0f, 100f) / 100f) * (maxVideoProgress - 10)).toInt()
+                                progressScope.launch {
+                                    downloadDao.updateProgress(taskId, DownloadStatus.DOWNLOADING_VIDEO, scaled)
+                                }
+                            }
+
+                            workDir.listFiles()?.firstOrNull {
+                                it.extension.equals("mp4", ignoreCase = true) ||
+                                    it.extension.equals("mkv", ignoreCase = true) ||
+                                    it.extension.equals("webm", ignoreCase = true)
+                            } ?: error("Arquivo de vídeo não encontrado após o download.")
+                        } catch (ytErr: Exception) {
+                            if (isStopped || !extractorRepository.isInstagramUrl(cleanUrl)) throw ytErr
+                            val embed = extractorRepository.fetchInstagramEmbedFallback(cleanUrl) ?: throw ytErr
+                            val tempMp4 = File(workDir, "$safeName.mp4")
+                            downloadDirectFile(embed.videoUrl, tempMp4, refererUrl = cleanUrl) { pct ->
+                                val scaled = (10 + (pct / 100f) * (maxVideoProgress - 10)).toInt()
+                                progressScope.launch {
+                                    downloadDao.updateProgress(taskId, DownloadStatus.DOWNLOADING_VIDEO, scaled)
+                                }
+                            }
+                            tempMp4
+                        }
                     }
 
                     savedVideoPath = mediaStoreHelper.saveVideoToPublic(videoFile, safeName)
@@ -246,20 +286,57 @@ class DownloadWorker @AssistedInject constructor(
         }
     }
 
+    private suspend fun downloadSniffedMedia(
+        mediaUrl: String,
+        refererUrl: String,
+        workDir: File,
+        safeName: String,
+        processId: String,
+        onProgress: (Int) -> Unit
+    ): File {
+        val tempMp4 = File(workDir, "$safeName.mp4")
+        if (mediaUrl.contains(".m3u8", ignoreCase = true)) {
+            val outTemplate = File(workDir, "$safeName.%(ext)s").absolutePath
+            val req = YoutubeDLRequest(mediaUrl).apply {
+                extractorRepository.applyExtractorOptions(this, refererUrl)
+                addOption("--user-agent", extractorRepository.getBrowserUserAgent())
+                addOption("--add-header", "Referer:$refererUrl")
+                addOption("--merge-output-format", "mp4")
+                addOption("-o", outTemplate)
+            }
+            YoutubeDL.getInstance().execute(req, processId) { progress, _, _ ->
+                onProgress(progress.toInt().coerceIn(0, 100))
+            }
+            return workDir.listFiles()?.firstOrNull {
+                it.extension.equals("mp4", ignoreCase = true) ||
+                    it.extension.equals("mkv", ignoreCase = true) ||
+                    it.extension.equals("webm", ignoreCase = true)
+            } ?: error("Falha ao montar vídeo HLS capturado.")
+        } else {
+            downloadDirectFile(mediaUrl, tempMp4, refererUrl = refererUrl, onProgress = onProgress)
+            return tempMp4
+        }
+    }
+
     private fun downloadDirectFile(
         directUrl: String,
         destFile: File,
+        refererUrl: String? = null,
         onProgress: (Int) -> Unit
     ) {
         val conn = (java.net.URL(directUrl).openConnection() as java.net.HttpURLConnection).apply {
             instanceFollowRedirects = true
             connectTimeout = 15000
             readTimeout = 20000
-            setRequestProperty(
-                "User-Agent",
-                "Mozilla/5.0 (Linux; Android 14; Redmi Note 13 Pro) AppleWebKit/537.36 " +
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-            )
+            setRequestProperty("User-Agent", extractorRepository.getBrowserUserAgent())
+            if (!refererUrl.isNullOrBlank()) {
+                setRequestProperty("Referer", refererUrl)
+            }
+            val cookie = extractorRepository.getCookieHeaderForUrl(directUrl)
+                ?: refererUrl?.let { extractorRepository.getCookieHeaderForUrl(it) }
+            if (!cookie.isNullOrBlank()) {
+                setRequestProperty("Cookie", cookie)
+            }
         }
         val totalBytes = conn.contentLengthLong
         var downloaded = 0L
@@ -297,7 +374,8 @@ class DownloadWorker @AssistedInject constructor(
             if (isStopped) throw firstErr
             val msg = firstErr.message.orEmpty()
             val shouldRetry = (msg.contains("403") || msg.contains("SABR", ignoreCase = true) ||
-                msg.contains("Sign in", ignoreCase = true)) && extractorRepository.tryAutoUpdateOnce()
+                msg.contains("Sign in", ignoreCase = true) ||
+                msg.contains("empty media response", ignoreCase = true)) && extractorRepository.tryAutoUpdateOnce()
             if (shouldRetry) {
                 YoutubeDL.getInstance().execute(requestBuilder(), processId, onProgress)
             } else {
@@ -351,5 +429,7 @@ class DownloadWorker @AssistedInject constructor(
         const val KEY_AUTHOR = "author"
         const val KEY_THUMB = "thumb"
         const val KEY_DURATION = "duration"
+        const val KEY_DIRECT_MEDIA_URL = "direct_media_url"
+        const val KEY_REFERER_URL = "referer_url"
     }
 }

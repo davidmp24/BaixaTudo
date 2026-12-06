@@ -10,8 +10,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -33,16 +35,29 @@ data class InstagramEmbedMedia(
 
 @Singleton
 class ExtractorRepository @Inject constructor(
-    @ApplicationContext private val context: Context
+    @ApplicationContext private val context: Context,
+    private val browserCookieManager: BrowserCookieManager
 ) {
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
     private var initialized = false
     private var autoUpdatedThisSession = false
 
-    private val mobileUserAgent =
-        "Mozilla/5.0 (Linux; Android 14; Redmi Note 13 Pro) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val mobileUserAgent: String
+        get() = browserCookieManager.mobileUserAgent
+
+    private val desktopUserAgent: String
+        get() = browserCookieManager.desktopUserAgent
+
+    fun syncBrowserCookies(): Set<String> = browserCookieManager.syncAllFromWebView()
+
+    fun getConnectedNetworks(): Set<String> = browserCookieManager.getConnectedNetworks()
+
+    fun clearBrowserSessions() = browserCookieManager.clearAllSessions()
+
+    fun getCookieHeaderForUrl(url: String): String? = browserCookieManager.getCookieHeaderForUrl(url)
+
+    fun getBrowserUserAgent(): String = browserCookieManager.mobileUserAgent
 
     suspend fun ensureInitialized() = withContext(Dispatchers.IO) {
         initMutex.withLock {
@@ -106,57 +121,205 @@ class ExtractorRepository @Inject constructor(
             request.addOption("--extractor-args", "youtube:player_client=android,ios,tv,web")
         }
         if (isInstagramUrl(url)) {
-            request.addOption("--user-agent", mobileUserAgent)
+            request.addOption("--user-agent", desktopUserAgent)
             request.addOption("--add-header", "Accept-Language:pt-BR,pt;q=0.9,en-US;q=0.8")
+        }
+        // Injeta cookies unificados do Navegador Interno (Instagram, Facebook, TikTok, X, YouTube)
+        browserCookieManager.getCookiesFile()?.let { cookieFile ->
+            request.addOption("--cookies", cookieFile.absolutePath)
         }
     }
 
+    private fun extractInstagramShortcode(url: String): String? {
+        val patterns = listOf(
+            Regex("instagram\\.com/(?:[^/?#]+/)?(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)"),
+            Regex("instagr\\.am/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)")
+        )
+        return patterns.firstNotNullOfOrNull { it.find(url)?.groupValues?.get(1) }
+    }
+
     suspend fun fetchInstagramEmbedFallback(url: String): InstagramEmbedMedia? = withContext(Dispatchers.IO) {
-        runCatching {
-            val shortcodeMatch = Regex("instagram\\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)").find(url)
-                ?: return@runCatching null
-            val shortcode = shortcodeMatch.groupValues[1]
-            val embedUrl = "https://www.instagram.com/p/$shortcode/embed/captioned/"
+        val shortcode = extractInstagramShortcode(url) ?: return@withContext null
 
-            val conn = (URL(embedUrl).openConnection() as HttpURLConnection).apply {
-                instanceFollowRedirects = true
-                connectTimeout = 10000
-                readTimeout = 10000
-                setRequestProperty("User-Agent", mobileUserAgent)
-                setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8")
-            }
-            val html = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
+        // Camada 1: Instagram GraphQL API (suporta Reels e Posts públicos/autenticados)
+        fetchInstagramViaGraphQL(shortcode)?.let { return@withContext it }
 
-            val videoRaw = Regex("\"video_url\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                ?: Regex("<video[^>]+src=\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                ?: return@runCatching null
+        // Camada 2: HTML Embed (/p/ e /reel/) com suporte a JSON normal e escapado
+        fetchInstagramViaEmbedHtml(shortcode)?.let { return@withContext it }
 
-            val videoUrl = unescapeJsonUrl(videoRaw)
-            if (!videoUrl.startsWith("http")) return@runCatching null
+        null
+    }
 
-            val thumbRaw = Regex("\"display_url\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                ?: Regex("\"thumbnail_src\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                ?: Regex("<img[^>]+class=\"EmbeddedMediaImage\"[^>]+src=\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                ?: ""
+    private fun fetchInstagramViaGraphQL(shortcode: String): InstagramEmbedMedia? {
+        val docIds = listOf("10015901848480474", "8845758582119845")
+        val cookieHeader = browserCookieManager.getCookieHeaderForUrl("https://www.instagram.com")
+        val csrfToken = browserCookieManager.getCsrfTokenForInstagram()
 
-            val authorRaw = Regex("\"username\"\\s*:\\s*\"([^\"]+)\"").find(html)?.groupValues?.get(1)
-                ?: "Instagram"
+        for (docId in docIds) {
+            val result = runCatching {
+                val variablesJson = "{\"shortcode\":\"$shortcode\"}"
+                val lsdToken = "AVqbxe3J_YA"
+                val formBody = buildString {
+                    append("av=0")
+                    append("&lsd=").append(URLEncoder.encode(lsdToken, "UTF-8"))
+                    append("&fb_api_caller_class=RelayModern")
+                    append("&fb_api_req_friendly_name=PolarisPostActionLoadPostQueryQuery")
+                    append("&variables=").append(URLEncoder.encode(variablesJson, "UTF-8"))
+                    append("&server_timestamps=true")
+                    append("&doc_id=").append(docId)
+                }
 
-            InstagramEmbedMedia(
-                videoUrl = videoUrl,
-                thumbnailUrl = if (thumbRaw.isNotBlank()) unescapeJsonUrl(thumbRaw) else "",
-                title = "Instagram ($shortcode)",
-                author = authorRaw
-            )
-        }.getOrNull()
+                val conn = (URL("https://www.instagram.com/api/graphql").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    doOutput = true
+                    instanceFollowRedirects = true
+                    connectTimeout = 10000
+                    readTimeout = 12000
+                    setRequestProperty("User-Agent", desktopUserAgent)
+                    setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                    setRequestProperty("Accept", "*/*")
+                    setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8")
+                    setRequestProperty("X-IG-App-ID", "936619743392459")
+                    setRequestProperty("X-FB-LSD", lsdToken)
+                    setRequestProperty("X-ASBD-ID", "129477")
+                    setRequestProperty("Sec-Fetch-Site", "same-origin")
+                    setRequestProperty("Origin", "https://www.instagram.com")
+                    setRequestProperty("Referer", "https://www.instagram.com/p/$shortcode/")
+                    if (!csrfToken.isNullOrBlank()) {
+                        setRequestProperty("X-CSRFToken", csrfToken)
+                    }
+                    if (!cookieHeader.isNullOrBlank()) {
+                        setRequestProperty("Cookie", cookieHeader)
+                    }
+                }
+
+                conn.outputStream.use { it.write(formBody.toByteArray(Charsets.UTF_8)) }
+
+                val code = conn.responseCode
+                val body = if (code in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else {
+                    conn.disconnect()
+                    return@runCatching null
+                }
+                conn.disconnect()
+
+                val root = JSONObject(body)
+                val data = root.optJSONObject("data") ?: return@runCatching null
+                val media = data.optJSONObject("xdt_shortcode_media")
+                    ?: data.optJSONObject("shortcode_media")
+                    ?: return@runCatching null
+
+                var videoUrl = media.optString("video_url", "").takeIf { it.startsWith("http") }
+                if (videoUrl == null) {
+                    val versions = media.optJSONArray("video_versions")
+                    if (versions != null && versions.length() > 0) {
+                        videoUrl = versions.optJSONObject(0)?.optString("url", "")
+                            ?.takeIf { it.startsWith("http") }
+                    }
+                }
+                if (videoUrl == null) {
+                    val edges = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+                    if (edges != null) {
+                        for (i in 0 until edges.length()) {
+                            val node = edges.optJSONObject(i)?.optJSONObject("node")
+                            val candidate = node?.optString("video_url", "")
+                            if (!candidate.isNullOrBlank() && candidate.startsWith("http")) {
+                                videoUrl = candidate
+                                break
+                            }
+                        }
+                    }
+                }
+                if (videoUrl == null) return@runCatching null
+
+                val thumbUrl = media.optString("display_url", "")
+                    .ifBlank { media.optString("thumbnail_src", "") }
+                val author = media.optJSONObject("owner")?.optString("username", "")
+                    ?.ifBlank { "Instagram" } ?: "Instagram"
+                val caption = media.optJSONObject("edge_media_to_caption")
+                    ?.optJSONArray("edges")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("node")
+                    ?.optString("text", "")
+                    ?.lineSequence()
+                    ?.firstOrNull()
+                    ?.trim()
+                    ?.take(70)
+                    ?.ifBlank { null }
+
+                InstagramEmbedMedia(
+                    videoUrl = videoUrl,
+                    thumbnailUrl = thumbUrl,
+                    title = caption ?: "Instagram ($shortcode)",
+                    author = author
+                )
+            }.getOrNull()
+
+            if (result != null) return result
+        }
+        return null
+    }
+
+    private fun fetchInstagramViaEmbedHtml(shortcode: String): InstagramEmbedMedia? {
+        val embedUrls = listOf(
+            "https://www.instagram.com/p/$shortcode/embed/captioned/",
+            "https://www.instagram.com/reel/$shortcode/embed/"
+        )
+        val cookieHeader = browserCookieManager.getCookieHeaderForUrl("https://www.instagram.com")
+
+        for (embedUrl in embedUrls) {
+            val result = runCatching {
+                val conn = (URL(embedUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = true
+                    connectTimeout = 10000
+                    readTimeout = 10000
+                    setRequestProperty("User-Agent", mobileUserAgent)
+                    setRequestProperty("Accept-Language", "pt-BR,pt;q=0.9,en-US;q=0.8")
+                    if (!cookieHeader.isNullOrBlank()) {
+                        setRequestProperty("Cookie", cookieHeader)
+                    }
+                }
+                val html = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
+
+                val videoRaw = Regex("""\\?"video_url\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"""").find(html)?.groupValues?.get(1)
+                    ?: Regex("""\\?"contentUrl\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"""").find(html)?.groupValues?.get(1)
+                    ?: Regex("""<video[^>]+src="([^"]+)"""").find(html)?.groupValues?.get(1)
+                    ?: return@runCatching null
+
+                val videoUrl = unescapeJsonUrl(videoRaw)
+                if (!videoUrl.startsWith("http")) return@runCatching null
+
+                val thumbRaw = Regex("""\\?"display_url\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"""").find(html)?.groupValues?.get(1)
+                    ?: Regex("""\\?"thumbnail_src\\?"\s*:\s*\\?"([^"\\]+(?:\\.[^"\\]*)*)\\?"""").find(html)?.groupValues?.get(1)
+                    ?: Regex("""<img[^>]+class="EmbeddedMediaImage"[^>]+src="([^"]+)"""").find(html)?.groupValues?.get(1)
+                    ?: ""
+
+                val authorRaw = Regex("""\\?"username\\?"\s*:\s*\\?"([^"\\]+)\\?"""").find(html)?.groupValues?.get(1)
+                    ?: "Instagram"
+
+                InstagramEmbedMedia(
+                    videoUrl = videoUrl,
+                    thumbnailUrl = if (thumbRaw.isNotBlank()) unescapeJsonUrl(thumbRaw) else "",
+                    title = "Instagram ($shortcode)",
+                    author = authorRaw
+                )
+            }.getOrNull()
+
+            if (result != null) return result
+        }
+        return null
     }
 
     private fun unescapeJsonUrl(raw: String): String {
         return raw
+            .replace("\\\\/", "/")
             .replace("\\/", "/")
+            .replace("\\\\u0026", "&")
             .replace("\\u0026", "&")
             .replace("&amp;", "&")
+            .replace("\\\"", "\"")
     }
 
     suspend fun tryAutoUpdateOnce(): Boolean = withContext(Dispatchers.IO) {
@@ -215,6 +378,15 @@ class ExtractorRepository @Inject constructor(
                             durationSeconds = 0L,
                             availableQualities = listOf(1080, 720)
                         )
+                    }
+                    val rawMsg = ytErr.message.orEmpty()
+                    val isAuthRequired = rawMsg.contains("empty media response", ignoreCase = true) ||
+                        rawMsg.contains("cookies", ignoreCase = true) ||
+                        rawMsg.contains("login", ignoreCase = true) ||
+                        rawMsg.contains("rate-limit", ignoreCase = true)
+                    if (isAuthRequired) {
+                        val hint = "O Instagram bloqueou o acesso direto para este vídeo. Toque em \"Abrir no Navegador\" para fazer login ou capturar o vídeo diretamente."
+                        throw IllegalStateException(hint, ytErr)
                     }
                 }
                 throw ytErr

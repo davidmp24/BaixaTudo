@@ -17,6 +17,8 @@ import com.baixatube.app.core.media.AudioCutMode
 import com.baixatube.app.core.media.FFmpegAudioEditor
 import com.baixatube.app.core.media.FFmpegVideoStickerEditor
 import com.baixatube.app.core.media.MediaStoreHelper
+import com.baixatube.app.core.media.StickerPackInfo
+import com.baixatube.app.core.media.WhatsAppStickerPackManager
 import com.baixatube.app.core.player.AudioPlayerController
 import com.baixatube.app.core.player.PlayerState
 import com.baixatube.app.feature.downloader.DownloadWorker
@@ -45,7 +47,10 @@ data class DownloadUiState(
     val selectedQuality: Int = 720,
     val selectedBitrate: Int = 192,
     val isUpdatingEngine: Boolean = false,
-    val engineMessage: String? = null
+    val engineMessage: String? = null,
+    val connectedNetworks: Set<String> = emptySet(),
+    val browserInitialUrl: String? = null,
+    val browserUserAgent: String = ""
 )
 
 data class CutterUiState(
@@ -85,11 +90,10 @@ data class StickerUiState(
     val zoomLevel: Float = 1f,
     val viewStartMs: Long = 0L,
     val viewEndMs: Long = 0L,
-    val withAudio: Boolean = true,
     val cropSquare: Boolean = true,
     val isGenerating: Boolean = false,
     val generatedStickerFile: File? = null,
-    val generatedStickerMime: String = "video/mp4",
+    val stickerPackInfo: StickerPackInfo? = null,
     val errorMessage: String? = null
 )
 
@@ -101,6 +105,7 @@ class MainViewModel @Inject constructor(
     private val extractorRepository: ExtractorRepository,
     private val ffmpegAudioEditor: FFmpegAudioEditor,
     private val ffmpegVideoStickerEditor: FFmpegVideoStickerEditor,
+    private val whatsAppStickerPackManager: WhatsAppStickerPackManager,
     private val mediaStoreHelper: MediaStoreHelper,
     val playerController: AudioPlayerController
 ) : ViewModel() {
@@ -110,7 +115,12 @@ class MainViewModel @Inject constructor(
 
     val playerState: StateFlow<PlayerState> = playerController.state
 
-    private val _downloadUi = MutableStateFlow(DownloadUiState())
+    private val _downloadUi = MutableStateFlow(
+        DownloadUiState(
+            connectedNetworks = extractorRepository.getConnectedNetworks(),
+            browserUserAgent = extractorRepository.getBrowserUserAgent()
+        )
+    )
     val downloadUi: StateFlow<DownloadUiState> = _downloadUi.asStateFlow()
 
     private val _cutterUi = MutableStateFlow(CutterUiState())
@@ -282,6 +292,105 @@ class MainViewModel @Inject constructor(
 
     fun clearEngineMessage() {
         _downloadUi.update { it.copy(engineMessage = null) }
+    }
+
+    fun openInAppBrowser(targetUrl: String? = null) {
+        val url = targetUrl?.trim()?.takeIf { it.startsWith("http", ignoreCase = true) }
+            ?: _downloadUi.value.urlInput.trim().takeIf { it.startsWith("http", ignoreCase = true) }
+            ?: "https://www.instagram.com/"
+        _downloadUi.update { it.copy(browserInitialUrl = url) }
+    }
+
+    fun closeInAppBrowser() {
+        val networks = extractorRepository.syncBrowserCookies()
+        _downloadUi.update {
+            it.copy(
+                browserInitialUrl = null,
+                connectedNetworks = networks
+            )
+        }
+    }
+
+    fun syncBrowserCookies() {
+        val networks = extractorRepository.syncBrowserCookies()
+        _downloadUi.update { it.copy(connectedNetworks = networks) }
+    }
+
+    fun clearBrowserSessions() {
+        extractorRepository.clearBrowserSessions()
+        _downloadUi.update { it.copy(connectedNetworks = emptySet()) }
+    }
+
+    fun extractFromBrowserPage(pageUrl: String) {
+        val networks = extractorRepository.syncBrowserCookies()
+        _downloadUi.update {
+            it.copy(
+                browserInitialUrl = null,
+                connectedNetworks = networks,
+                urlInput = pageUrl,
+                extractError = null
+            )
+        }
+        analyzeUrl(pageUrl)
+    }
+
+    fun startDirectCapturedDownload(
+        pageUrl: String,
+        mediaUrl: String,
+        title: String,
+        thumbnailUrl: String
+    ) {
+        val networks = extractorRepository.syncBrowserCookies()
+        val state = _downloadUi.value
+        val cleanTitle = title.ifBlank { "Vídeo do Navegador" }
+
+        viewModelScope.launch {
+            val taskId = downloadDao.insert(
+                DownloadEntity(
+                    title = cleanTitle,
+                    author = "Navegador BaixaTube",
+                    sourceUrl = pageUrl,
+                    thumbnailUrl = thumbnailUrl,
+                    mode = state.selectedMode,
+                    status = DownloadStatus.QUEUED,
+                    durationSeconds = 0L
+                )
+            )
+
+            val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+                .setInputData(
+                    workDataOf(
+                        DownloadWorker.KEY_TASK_ID to taskId,
+                        DownloadWorker.KEY_URL to pageUrl,
+                        DownloadWorker.KEY_MODE to state.selectedMode.name,
+                        DownloadWorker.KEY_MAX_HEIGHT to state.selectedQuality,
+                        DownloadWorker.KEY_MP3_BITRATE to state.selectedBitrate,
+                        DownloadWorker.KEY_TITLE to cleanTitle,
+                        DownloadWorker.KEY_AUTHOR to "Navegador BaixaTube",
+                        DownloadWorker.KEY_THUMB to thumbnailUrl,
+                        DownloadWorker.KEY_DURATION to 0L,
+                        DownloadWorker.KEY_DIRECT_MEDIA_URL to mediaUrl,
+                        DownloadWorker.KEY_REFERER_URL to pageUrl
+                    )
+                )
+                .build()
+
+            workManager.enqueueUniqueWork(
+                "download_$taskId",
+                ExistingWorkPolicy.REPLACE,
+                request
+            )
+
+            _downloadUi.update {
+                it.copy(
+                    browserInitialUrl = null,
+                    connectedNetworks = networks,
+                    urlInput = "",
+                    preview = null,
+                    extractError = null
+                )
+            }
+        }
     }
 
     fun cancelDownload(item: DownloadEntity) {
@@ -742,10 +851,6 @@ class MainViewModel @Inject constructor(
         _stickerUi.update { it.copy(viewStartMs = newStart, viewEndMs = newEnd) }
     }
 
-    fun toggleStickerAudio() {
-        _stickerUi.update { it.copy(withAudio = !it.withAudio, generatedStickerFile = null) }
-    }
-
     fun toggleStickerCropSquare() {
         _stickerUi.update { it.copy(cropSquare = !it.cropSquare, generatedStickerFile = null) }
     }
@@ -754,31 +859,50 @@ class MainViewModel @Inject constructor(
         val state = _stickerUi.value
         val src = state.sourceFile ?: return
         viewModelScope.launch {
-            _stickerUi.update { it.copy(isGenerating = true, errorMessage = null, generatedStickerFile = null) }
-            val ext = if (state.withAudio) "mp4" else "webp"
-            val mime = if (state.withAudio) "video/mp4" else "image/webp"
+            _stickerUi.update {
+                it.copy(
+                    isGenerating = true,
+                    errorMessage = null,
+                    generatedStickerFile = null,
+                    stickerPackInfo = null
+                )
+            }
             val safeName = mediaStoreHelper.sanitizeFileName(state.sourceTitle)
+            val stamp = System.currentTimeMillis()
             val outFile = File(
                 mediaStoreHelper.getWorkingDir(),
-                "sticker_${safeName}_${System.currentTimeMillis()}.$ext"
+                "sticker_${safeName}_$stamp.webp"
             )
-            ffmpegVideoStickerEditor.createSticker(
+            val trayTempFile = File(
+                mediaStoreHelper.getWorkingDir(),
+                "tray_$stamp.png"
+            )
+            ffmpegVideoStickerEditor.createAnimatedWebpSticker(
                 inputFile = src,
                 outputFile = outFile,
                 startMs = state.startMs,
                 durationMs = state.clipDurationMs,
-                withAudio = state.withAudio,
                 cropSquare = state.cropSquare
-            ).onSuccess { created ->
+            ).onSuccess { createdWebp ->
+                val trayFile = ffmpegVideoStickerEditor.createTrayIcon(
+                    inputFile = src,
+                    startMs = state.startMs,
+                    outputPng = trayTempFile
+                ).getOrNull()
+                val packInfo = runCatching {
+                    whatsAppStickerPackManager.addStickerToPack(createdWebp, trayFile)
+                }.getOrNull()
+                runCatching { trayTempFile.delete() }
                 _stickerUi.update {
                     it.copy(
                         isGenerating = false,
-                        generatedStickerFile = created,
-                        generatedStickerMime = mime
+                        generatedStickerFile = createdWebp,
+                        stickerPackInfo = packInfo
                     )
                 }
             }.onFailure { err ->
                 outFile.delete()
+                trayTempFile.delete()
                 _stickerUi.update {
                     it.copy(
                         isGenerating = false,

@@ -1,7 +1,10 @@
 package com.baixatube.app.ui.screens
 
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
+import com.baixatube.app.core.media.StickerPackInfo
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -51,7 +54,6 @@ fun StickerScreen(
     onClipDurationChange: (Long) -> Unit,
     onZoomScaleChange: (Float, Float) -> Unit,
     onPanWindow: (Long) -> Unit,
-    onToggleAudio: () -> Unit,
     onToggleCropSquare: () -> Unit,
     onGenerateSticker: () -> Unit
 ) {
@@ -83,8 +85,8 @@ fun StickerScreen(
         }
     }
 
-    LaunchedEffect(uiState.withAudio) {
-        previewPlayer.volume = if (uiState.withAudio) 1f else 0f
+    LaunchedEffect(previewPlayer) {
+        previewPlayer.volume = 0f
     }
 
     LaunchedEffect(uiState.sourceFile, uiState.startMs, uiState.clipDurationMs) {
@@ -114,7 +116,7 @@ fun StickerScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Selecione até 4 segundos da cena com zoom, áudio opcional e envie para o WhatsApp",
+            text = "Selecione até 4 segundos da cena, converta em figurinha WebP animada (512x512) e envie ao contato no WhatsApp",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -172,7 +174,7 @@ fun StickerScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                     Text(
-                        text = if (uiState.withAudio) "COM ÁUDIO" else "SEM ÁUDIO",
+                        text = "WEBP 512x512",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White,
                         modifier = Modifier
@@ -353,17 +355,18 @@ fun StickerScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        FilterChip(
-                            selected = uiState.withAudio,
-                            onClick = onToggleAudio,
-                            label = { Text("Figurinha com Áudio") }
-                        )
                         FilterChip(
                             selected = uiState.cropSquare,
                             onClick = onToggleCropSquare,
-                            label = { Text("Recorte 1:1") }
+                            label = { Text("Recorte 1:1 (Preencher)") }
+                        )
+                        Text(
+                            text = "WebP Animado • <= 500 KB",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentTeal
                         )
                     }
 
@@ -380,7 +383,7 @@ fun StickerScreen(
                                 color = Color.White
                             )
                             Spacer(Modifier.width(8.dp))
-                            Text("Criando figurinha...")
+                            Text("Convertendo em figurinha WebP...")
                         } else {
                             Icon(Icons.Default.AutoAwesome, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
@@ -392,7 +395,7 @@ fun StickerScreen(
 
             uiState.generatedStickerFile?.let { stickerFile ->
                 Card(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = AccentTeal.copy(alpha = 0.14f))
                 ) {
                     Column(
@@ -402,13 +405,13 @@ fun StickerScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Figurinha pronta para o WhatsApp!",
+                            text = "Figurinha WebP pronta para envio!",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = AccentTeal
                         )
                         Text(
-                            text = "${stickerFile.name} • ${(stickerFile.length() / 1024)} KB",
+                            text = "WebP Animado 512x512 • ${(stickerFile.length() / 1024).coerceAtLeast(1)} KB",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -418,28 +421,35 @@ fun StickerScreen(
                         ) {
                             Button(
                                 onClick = {
-                                    shareStickerToWhatsApp(context, stickerFile, uiState.generatedStickerMime, directWhatsApp = true)
+                                    sendStickerToContact(context, stickerFile)
                                 },
-                                modifier = Modifier.weight(1.3f),
+                                modifier = Modifier.weight(1.2f),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.Black)
                             ) {
                                 Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
-                                Text("Enviar ao WhatsApp", fontWeight = FontWeight.SemiBold)
+                                Text("Enviar", fontWeight = FontWeight.SemiBold)
                             }
-                            OutlinedButton(
-                                onClick = {
-                                    shareStickerToWhatsApp(context, stickerFile, uiState.generatedStickerMime, directWhatsApp = false)
-                                },
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp)
-                            ) {
-                                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Outros")
+                            uiState.stickerPackInfo?.let { pack ->
+                                OutlinedButton(
+                                    onClick = {
+                                        addStickerPackToWhatsApp(context, pack)
+                                    },
+                                    modifier = Modifier.weight(1.1f),
+                                    shape = RoundedCornerShape(12.dp)
+                                ) {
+                                    Icon(Icons.Default.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Pacote WA", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
                             }
                         }
+                        Text(
+                            text = "Toque em \"Enviar\" para escolher o contato no WhatsApp ou em \"Pacote WA\" para fixar na bandeja de figurinhas animadas.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -486,33 +496,56 @@ fun StickerScreen(
     }
 }
 
-private fun shareStickerToWhatsApp(
-    context: android.content.Context,
-    file: File,
-    mimeType: String,
-    directWhatsApp: Boolean
+private fun sendStickerToContact(
+    context: Context,
+    file: File
 ) {
     val uri = FileProvider.getUriForFile(
         context,
         "${context.packageName}.fileprovider",
         file
     )
-    if (directWhatsApp) {
+    val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
+    for (pkg in packages) {
         val waIntent = Intent(Intent.ACTION_SEND).apply {
-            type = mimeType
+            type = "image/webp"
             putExtra(Intent.EXTRA_STREAM, uri)
-            setPackage("com.whatsapp")
+            setPackage(pkg)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        val launched = runCatching { context.startActivity(waIntent) }.isSuccess
-        if (launched) return
+        if (runCatching { context.startActivity(waIntent) }.isSuccess) {
+            return
+        }
     }
     val chooser = Intent(Intent.ACTION_SEND).apply {
-        type = mimeType
+        type = "image/webp"
         putExtra(Intent.EXTRA_STREAM, uri)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
     }
     runCatching {
         context.startActivity(Intent.createChooser(chooser, "Enviar figurinha"))
     }
+}
+
+private fun addStickerPackToWhatsApp(
+    context: Context,
+    pack: StickerPackInfo
+) {
+    val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
+    for (pkg in packages) {
+        val intent = Intent("com.whatsapp.intent.action.ENABLE_STICKER_PACK").apply {
+            setPackage(pkg)
+            putExtra("sticker_pack_id", pack.identifier)
+            putExtra("sticker_pack_authority", pack.authority)
+            putExtra("sticker_pack_name", pack.name)
+        }
+        if (runCatching { context.startActivity(intent) }.isSuccess) {
+            return
+        }
+    }
+    Toast.makeText(
+        context,
+        "WhatsApp não encontrado neste aparelho.",
+        Toast.LENGTH_SHORT
+    ).show()
 }
