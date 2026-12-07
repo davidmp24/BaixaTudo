@@ -7,6 +7,7 @@ import com.yausername.ffmpeg.FFmpeg
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 import java.io.File
 import java.util.Locale
 import javax.inject.Inject
@@ -94,7 +95,10 @@ class FFmpegVideoStickerEditor @Inject constructor(
         outputFile: File,
         startMs: Long,
         durationMs: Long,
-        cropSquare: Boolean
+        cropSquare: Boolean,
+        imageZoom: Float = 1f,
+        imageOffsetX: Float = 0f,
+        imageOffsetY: Float = 0f
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             if (!inputFile.exists() || inputFile.length() == 0L) {
@@ -102,12 +106,16 @@ class FFmpegVideoStickerEditor @Inject constructor(
             }
             val safeStartSec = formatSec(startMs.coerceAtLeast(0L))
             val safeDurSec = formatSec(durationMs.coerceIn(500L, 4000L))
+            val safeZoom = imageZoom.coerceIn(1f, 4f)
+            val safeOffsetX = imageOffsetX.coerceIn(-1f, 1f)
+            val safeOffsetY = imageOffsetY.coerceIn(-1f, 1f)
 
-            val scaleFilter = if (cropSquare) {
-                "scale=512:512:force_original_aspect_ratio=increase,crop=512:512"
-            } else {
-                "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
-            }
+            val scaleFilter = buildZoomCropFilter(
+                cropSquare = cropSquare,
+                zoom = safeZoom,
+                offsetX = safeOffsetX,
+                offsetY = safeOffsetY
+            )
 
             // Perfis progressivos de compressão para respeitar o limite oficial de 500 KB do WhatsApp
             val profiles = listOf(
@@ -227,6 +235,40 @@ class FFmpegVideoStickerEditor @Inject constructor(
             } finally {
                 runCatching { retriever.release() }
             }
+        }
+    }
+
+    private fun buildZoomCropFilter(
+        cropSquare: Boolean,
+        zoom: Float,
+        offsetX: Float,
+        offsetY: Float
+    ): String {
+        if (zoom <= 1.01f) {
+            return if (cropSquare) {
+                "scale=512:512:force_original_aspect_ratio=increase,crop=512:512"
+            } else {
+                "scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000"
+            }
+        }
+
+        // Garante dimensão par >= 512 para evitar artefatos de chroma subsampling
+        val rawScaled = (512f * zoom).roundToInt().coerceAtLeast(512)
+        val scaledSize = if (rawScaled % 2 == 0) rawScaled else rawScaled + 1
+        val maxCrop = (scaledSize - 512).coerceAtLeast(0)
+        // offsetX > 0 move a imagem para a direita (revela borda esquerda -> cropX menor)
+        val cropX = ((1f - offsetX) * 0.5f * maxCrop).roundToInt().coerceIn(0, maxCrop)
+        val cropY = ((1f - offsetY) * 0.5f * maxCrop).roundToInt().coerceIn(0, maxCrop)
+
+        return if (cropSquare) {
+            "scale=$scaledSize:$scaledSize:force_original_aspect_ratio=increase," +
+                "crop=$scaledSize:$scaledSize," +
+                "crop=512:512:$cropX:$cropY"
+        } else {
+            "scale=512:512:force_original_aspect_ratio=decrease," +
+                "pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000," +
+                "scale=$scaledSize:$scaledSize," +
+                "crop=512:512:$cropX:$cropY"
         }
     }
 

@@ -152,6 +152,8 @@ class MainActivity : ComponentActivity() {
                                 onZoomScaleChange = viewModel::setStickerZoomScale,
                                 onPanWindow = viewModel::panStickerViewWindow,
                                 onToggleCropSquare = viewModel::toggleStickerCropSquare,
+                                onImageTransformChange = viewModel::updateStickerImageTransform,
+                                onResetImageTransform = viewModel::resetStickerImageTransform,
                                 onGenerateSticker = viewModel::generateSticker
                             )
 

@@ -91,6 +91,9 @@ data class StickerUiState(
     val viewStartMs: Long = 0L,
     val viewEndMs: Long = 0L,
     val cropSquare: Boolean = true,
+    val imageZoom: Float = 1f,
+    val imageOffsetX: Float = 0f,
+    val imageOffsetY: Float = 0f,
     val isGenerating: Boolean = false,
     val generatedStickerFile: File? = null,
     val stickerPackInfo: StickerPackInfo? = null,
@@ -785,7 +788,10 @@ class MainViewModel @Inject constructor(
                         clipDurationMs = initialClip,
                         zoomLevel = 1f,
                         viewStartMs = 0L,
-                        viewEndMs = durationMs
+                        viewEndMs = durationMs,
+                        imageZoom = 1f,
+                        imageOffsetX = 0f,
+                        imageOffsetY = 0f
                     )
                 }
             } catch (e: Exception) {
@@ -852,7 +858,39 @@ class MainViewModel @Inject constructor(
     }
 
     fun toggleStickerCropSquare() {
-        _stickerUi.update { it.copy(cropSquare = !it.cropSquare, generatedStickerFile = null) }
+        _stickerUi.update {
+            it.copy(
+                cropSquare = !it.cropSquare,
+                imageZoom = 1f,
+                imageOffsetX = 0f,
+                imageOffsetY = 0f,
+                generatedStickerFile = null
+            )
+        }
+    }
+
+    fun updateStickerImageTransform(zoom: Float, offsetX: Float, offsetY: Float) {
+        val clampedZoom = zoom.coerceIn(1f, 4f)
+        val resetOffset = clampedZoom <= 1.01f
+        _stickerUi.update {
+            it.copy(
+                imageZoom = if (resetOffset) 1f else clampedZoom,
+                imageOffsetX = if (resetOffset) 0f else offsetX.coerceIn(-1f, 1f),
+                imageOffsetY = if (resetOffset) 0f else offsetY.coerceIn(-1f, 1f),
+                generatedStickerFile = null
+            )
+        }
+    }
+
+    fun resetStickerImageTransform() {
+        _stickerUi.update {
+            it.copy(
+                imageZoom = 1f,
+                imageOffsetX = 0f,
+                imageOffsetY = 0f,
+                generatedStickerFile = null
+            )
+        }
     }
 
     fun generateSticker() {
@@ -882,7 +920,10 @@ class MainViewModel @Inject constructor(
                 outputFile = outFile,
                 startMs = state.startMs,
                 durationMs = state.clipDurationMs,
-                cropSquare = state.cropSquare
+                cropSquare = state.cropSquare,
+                imageZoom = state.imageZoom,
+                imageOffsetX = state.imageOffsetX,
+                imageOffsetY = state.imageOffsetY
             ).onSuccess { createdWebp ->
                 val trayFile = ffmpegVideoStickerEditor.createTrayIcon(
                     inputFile = src,

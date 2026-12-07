@@ -30,22 +30,28 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.baixatube.app.core.media.StickerPackInfo
 import com.baixatube.app.ui.StickerUiState
 import com.baixatube.app.ui.theme.AccentTeal
 import com.baixatube.app.ui.theme.PrimaryRed
 import kotlinx.coroutines.delay
+import java.util.Locale
 
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun StickerScreen(
     uiState: StickerUiState,
@@ -55,6 +61,8 @@ fun StickerScreen(
     onZoomScaleChange: (Float, Float) -> Unit,
     onPanWindow: (Long) -> Unit,
     onToggleCropSquare: () -> Unit,
+    onImageTransformChange: (Float, Float, Float) -> Unit,
+    onResetImageTransform: () -> Unit,
     onGenerateSticker: () -> Unit
 ) {
     val context = LocalContext.current
@@ -175,7 +183,12 @@ fun StickerScreen(
                 }
             }
         } else if (uiState.sourceFile != null) {
-            // Prévia 1:1 da cena selecionada
+            // Prévia 1:1 interativa com pinça (zoom) e arraste (enquadramento do recorte)
+            val currentImgZoom by rememberUpdatedState(uiState.imageZoom)
+            val currentImgOffX by rememberUpdatedState(uiState.imageOffsetX)
+            val currentImgOffY by rememberUpdatedState(uiState.imageOffsetY)
+            var previewBoxPx by remember { mutableFloatStateOf(0f) }
+
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -184,20 +197,72 @@ fun StickerScreen(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(210.dp)
+                        .size(220.dp)
                         .clip(RoundedCornerShape(16.dp))
                         .background(Color.Black)
                         .border(2.dp, AccentTeal.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
+                        .onSizeChanged { previewBoxPx = it.width.toFloat().coerceAtLeast(1f) }
+                        .pointerInput(uiState.sourceFile) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                val newZoom = (currentImgZoom * zoom).coerceIn(1f, 4f)
+                                val maxT = (previewBoxPx * (newZoom - 1f)) / 2f
+                                if (maxT <= 1f) {
+                                    onImageTransformChange(1f, 0f, 0f)
+                                } else {
+                                    val prevMaxT = (previewBoxPx * (currentImgZoom - 1f)) / 2f
+                                    val curTx = currentImgOffX * prevMaxT
+                                    val curTy = currentImgOffY * prevMaxT
+                                    val nextOffX = ((curTx + pan.x) / maxT).coerceIn(-1f, 1f)
+                                    val nextOffY = ((curTy + pan.y) / maxT).coerceIn(-1f, 1f)
+                                    onImageTransformChange(newZoom, nextOffX, nextOffY)
+                                }
+                            }
+                        }
                 ) {
+                    val maxT = (previewBoxPx * (uiState.imageZoom - 1f)) / 2f
                     AndroidView(
                         factory = { ctx ->
                             PlayerView(ctx).apply {
                                 player = previewPlayer
                                 useController = false
+                                resizeMode = if (uiState.cropSquare) {
+                                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                } else {
+                                    AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                }
                             }
                         },
-                        modifier = Modifier.fillMaxSize()
+                        update = { pv ->
+                            pv.resizeMode = if (uiState.cropSquare) {
+                                AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            } else {
+                                AspectRatioFrameLayout.RESIZE_MODE_FIT
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = uiState.imageZoom
+                                scaleY = uiState.imageZoom
+                                translationX = uiState.imageOffsetX * maxT
+                                translationY = uiState.imageOffsetY * maxT
+                            }
                     )
+
+                    if (uiState.imageZoom > 1.02f) {
+                        Text(
+                            text = String.format(Locale.US, "%.1fx", uiState.imageZoom),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = AccentTeal,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                                .background(Color.Black.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+
                     Text(
                         text = "WEBP 512x512",
                         style = MaterialTheme.typography.labelSmall,
@@ -207,6 +272,95 @@ fun StickerScreen(
                             .padding(8.dp)
                             .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(6.dp))
                             .padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // Controle de Zoom e Enquadramento do Recorte da Imagem
+            Card(
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Zoom da Imagem (${String.format(Locale.US, "%.1fx", uiState.imageZoom)})",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AccentTeal
+                        )
+                        if (uiState.imageZoom > 1.02f || uiState.imageOffsetX != 0f || uiState.imageOffsetY != 0f) {
+                            TextButton(
+                                onClick = onResetImageTransform,
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.RestartAlt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.width(4.dp))
+                                Text("Resetar", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                onImageTransformChange(
+                                    (uiState.imageZoom - 0.25f).coerceAtLeast(1f),
+                                    uiState.imageOffsetX,
+                                    uiState.imageOffsetY
+                                )
+                            },
+                            enabled = uiState.imageZoom > 1f,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Default.ZoomOut, contentDescription = "Afastar imagem", modifier = Modifier.size(16.dp))
+                        }
+
+                        Slider(
+                            value = uiState.imageZoom,
+                            onValueChange = { z ->
+                                onImageTransformChange(z, uiState.imageOffsetX, uiState.imageOffsetY)
+                            },
+                            valueRange = 1f..4f,
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        FilledTonalIconButton(
+                            onClick = {
+                                onImageTransformChange(
+                                    (uiState.imageZoom + 0.25f).coerceAtMost(4f),
+                                    uiState.imageOffsetX,
+                                    uiState.imageOffsetY
+                                )
+                            },
+                            enabled = uiState.imageZoom < 4f,
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(Icons.Default.ZoomIn, contentDescription = "Aproximar imagem", modifier = Modifier.size(16.dp))
+                        }
+                    }
+
+                    Text(
+                        text = "Use pinça na imagem ou o controle acima para dar zoom e arraste para enquadrar o recorte.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
