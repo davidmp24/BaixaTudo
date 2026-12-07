@@ -158,7 +158,28 @@ class FFmpegVideoStickerEditor @Inject constructor(
         quality: Int,
         compression: Int
     ): Pair<Int, String> {
-        val primaryArgs = listOf(
+        // Prioriza libwebp_anim para garantir chunks ANIM/ANMF exigidos pelo WhatsApp
+        val animArgs = listOf(
+            "-y",
+            "-ss", startSec,
+            "-i", inputFile.absolutePath,
+            "-t", durSec,
+            "-vf", vf,
+            "-c:v", "libwebp_anim",
+            "-lossless", "0",
+            "-compression_level", compression.toString(),
+            "-q:v", quality.toString(),
+            "-loop", "0",
+            "-an",
+            outputFile.absolutePath
+        )
+        val animResult = runFFmpeg(animArgs)
+        if (animResult.first == 0 && outputFile.exists() && outputFile.length() > 0L) {
+            return animResult
+        }
+
+        // Fallback para libwebp padrão caso o binário compile ambos sob libwebp
+        val fallbackArgs = listOf(
             "-y",
             "-ss", startSec,
             "-i", inputFile.absolutePath,
@@ -172,26 +193,6 @@ class FFmpegVideoStickerEditor @Inject constructor(
             "-preset", "default",
             "-an",
             "-vsync", "0",
-            outputFile.absolutePath
-        )
-        val primary = runFFmpeg(primaryArgs)
-        if (primary.first == 0 && outputFile.exists() && outputFile.length() > 0L) {
-            return primary
-        }
-
-        // Fallback para libwebp_anim caso o binário exija explicitamente o encoder animado
-        val fallbackArgs = listOf(
-            "-y",
-            "-ss", startSec,
-            "-i", inputFile.absolutePath,
-            "-t", durSec,
-            "-vf", vf,
-            "-c:v", "libwebp_anim",
-            "-lossless", "0",
-            "-compression_level", compression.toString(),
-            "-q:v", quality.toString(),
-            "-loop", "0",
-            "-an",
             outputFile.absolutePath
         )
         return runFFmpeg(fallbackArgs)

@@ -46,7 +46,7 @@ class WhatsAppStickerContentProvider : ContentProvider() {
                 val cursor = MatrixCursor(STICKER_COLUMNS)
                 if (id == pack.identifier) {
                     pack.stickerFiles.forEach { fileName ->
-                        cursor.addRow(arrayOf(fileName, ""))
+                        cursor.addRow(arrayOf(fileName, "\uD83D\uDE00"))
                     }
                 }
                 cursor
@@ -97,8 +97,10 @@ class WhatsAppStickerContentProvider : ContentProvider() {
                     "",
                     "",
                     "",
+                    "",
+                    "",
                     pack.imageDataVersion,
-                    1, // avoid_cache = true (força atualização ao criar novas figurinhas)
+                    1, // whatsapp_will_not_cache_stickers = true
                     1  // animated_sticker_pack = true
                 )
             )
@@ -125,6 +127,8 @@ class WhatsAppStickerContentProvider : ContentProvider() {
             "ios_app_download_link",
             "sticker_pack_publisher_email",
             "sticker_pack_publisher_website",
+            "privacy_policy_website",
+            "license_agreement_website",
             "image_data_version",
             "whatsapp_will_not_cache_stickers",
             "animated_sticker_pack"

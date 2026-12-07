@@ -1,10 +1,10 @@
 package com.baixatube.app.ui.screens
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
-import com.baixatube.app.core.media.StickerPackInfo
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -36,15 +37,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.FileProvider
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.baixatube.app.core.media.StickerPackInfo
 import com.baixatube.app.ui.StickerUiState
 import com.baixatube.app.ui.theme.AccentTeal
 import com.baixatube.app.ui.theme.PrimaryRed
 import kotlinx.coroutines.delay
-import java.io.File
 
 @Composable
 fun StickerScreen(
@@ -58,11 +58,36 @@ fun StickerScreen(
     onGenerateSticker: () -> Unit
 ) {
     val context = LocalContext.current
+    var waStatusMessage by remember { mutableStateOf<String?>(null) }
+    var waStatusError by remember { mutableStateOf<String?>(null) }
+
     val videoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            waStatusMessage = null
+            waStatusError = null
             onPickVideo(uri, uri.lastPathSegment ?: "video_figurinha")
+        }
+    }
+
+    val whatsappStickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val validationError = result.data?.getStringExtra("validation_error")
+        when {
+            !validationError.isNullOrBlank() -> {
+                waStatusError = "WhatsApp recusou o pacote: $validationError"
+                waStatusMessage = null
+            }
+            result.resultCode == Activity.RESULT_OK -> {
+                waStatusMessage = "Figurinha animada salva na bandeja \"Figurinhas BaixaTube\" do WhatsApp!"
+                waStatusError = null
+            }
+            else -> {
+                waStatusMessage = "Verifique a bandeja \"Figurinhas BaixaTube\" dentro de qualquer conversa do WhatsApp."
+                waStatusError = null
+            }
         }
     }
 
@@ -116,7 +141,7 @@ fun StickerScreen(
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Selecione até 4 segundos da cena, converta em figurinha WebP animada (512x512) e envie ao contato no WhatsApp",
+            text = "Selecione até 4 segundos da cena, converta em figurinha WebP animada (512x512) e salve direto na bandeja de figurinhas do WhatsApp",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -405,7 +430,7 @@ fun StickerScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Figurinha WebP pronta para envio!",
+                            text = "Figurinha animada pronta!",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = AccentTeal
@@ -419,34 +444,59 @@ fun StickerScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Button(
-                                onClick = {
-                                    sendStickerToContact(context, stickerFile)
-                                },
-                                modifier = Modifier.weight(1.2f),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentTeal, contentColor = Color.Black)
-                            ) {
-                                Icon(Icons.Default.Send, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Enviar", fontWeight = FontWeight.SemiBold)
-                            }
                             uiState.stickerPackInfo?.let { pack ->
-                                OutlinedButton(
+                                Button(
                                     onClick = {
-                                        addStickerPackToWhatsApp(context, pack)
+                                        waStatusError = null
+                                        val intent = buildWhatsAppStickerPackIntent(context, pack)
+                                        if (intent != null) {
+                                            whatsappStickerLauncher.launch(intent)
+                                        } else {
+                                            waStatusError = "WhatsApp não encontrado neste aparelho."
+                                        }
                                     },
-                                    modifier = Modifier.weight(1.1f),
-                                    shape = RoundedCornerShape(12.dp)
+                                    modifier = Modifier.weight(1.35f),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AccentTeal,
+                                        contentColor = Color.Black
+                                    )
                                 ) {
                                     Icon(Icons.Default.LibraryAdd, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(4.dp))
-                                    Text("Pacote WA", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Salvar no WhatsApp", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
                             }
+                            OutlinedButton(
+                                onClick = { openWhatsAppApp(context) },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Abrir WA", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
                         }
+
+                        waStatusMessage?.let { msg ->
+                            Text(
+                                text = msg,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = AccentTeal,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        waStatusError?.let { err ->
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PrimaryRed
+                            )
+                        }
+
                         Text(
-                            text = "Toque em \"Enviar\" para escolher o contato no WhatsApp ou em \"Pacote WA\" para fixar na bandeja de figurinhas animadas.",
+                            text = "Salve no WhatsApp para enviar como figurinha animada real pela bandeja de figurinhas da conversa (o Android não permite enviar figurinhas via compartilhamento comum de imagem).",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -496,41 +546,11 @@ fun StickerScreen(
     }
 }
 
-private fun sendStickerToContact(
-    context: Context,
-    file: File
-) {
-    val uri = FileProvider.getUriForFile(
-        context,
-        "${context.packageName}.fileprovider",
-        file
-    )
-    val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
-    for (pkg in packages) {
-        val waIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/webp"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            setPackage(pkg)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        if (runCatching { context.startActivity(waIntent) }.isSuccess) {
-            return
-        }
-    }
-    val chooser = Intent(Intent.ACTION_SEND).apply {
-        type = "image/webp"
-        putExtra(Intent.EXTRA_STREAM, uri)
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    runCatching {
-        context.startActivity(Intent.createChooser(chooser, "Enviar figurinha"))
-    }
-}
-
-private fun addStickerPackToWhatsApp(
+private fun buildWhatsAppStickerPackIntent(
     context: Context,
     pack: StickerPackInfo
-) {
+): Intent? {
+    val pm = context.packageManager
     val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
     for (pkg in packages) {
         val intent = Intent("com.whatsapp.intent.action.ENABLE_STICKER_PACK").apply {
@@ -539,7 +559,20 @@ private fun addStickerPackToWhatsApp(
             putExtra("sticker_pack_authority", pack.authority)
             putExtra("sticker_pack_name", pack.name)
         }
-        if (runCatching { context.startActivity(intent) }.isSuccess) {
+        if (intent.resolveActivity(pm) != null) {
+            return intent
+        }
+    }
+    return null
+}
+
+private fun openWhatsAppApp(context: Context) {
+    val pm = context.packageManager
+    val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
+    for (pkg in packages) {
+        val launch = pm.getLaunchIntentForPackage(pkg)
+        if (launch != null) {
+            context.startActivity(launch)
             return
         }
     }
