@@ -80,6 +80,14 @@ class ExtractorRepository @Inject constructor(
         return lower.contains("instagram.com") || lower.contains("instagr.am")
     }
 
+    fun isXUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("x.com/") ||
+            lower.contains("twitter.com/") ||
+            lower.contains("mobile.twitter.com/") ||
+            lower.contains("t.co/")
+    }
+
     suspend fun normalizeAndResolveUrl(rawUrl: String): String = withContext(Dispatchers.IO) {
         var cleaned = rawUrl.trim()
         if (isInstagramUrl(cleaned)) {
@@ -89,7 +97,12 @@ class ExtractorRepository @Inject constructor(
             // Remove parâmetros de rastreamento (?igsh=..., ?utm_source=..., etc.)
             cleaned = cleaned.substringBefore("?")
             if (!cleaned.endsWith("/")) cleaned = "$cleaned/"
-        } else if (cleaned.contains("tiktok.com") || cleaned.contains("facebook.com") || cleaned.contains("x.com")) {
+        } else if (isXUrl(cleaned)) {
+            if (cleaned.lowercase().contains("t.co/")) {
+                cleaned = resolveRedirectUrl(cleaned) ?: cleaned
+            }
+            cleaned = cleaned.substringBefore("?")
+        } else if (cleaned.contains("tiktok.com") || cleaned.contains("facebook.com")) {
             cleaned = cleaned.substringBefore("?igsh=").substringBefore("&fbclid=").substringBefore("?fbclid=")
         }
         cleaned
@@ -322,6 +335,177 @@ class ExtractorRepository @Inject constructor(
             .replace("\\\"", "\"")
     }
 
+    private fun extractXTweetId(url: String): String? {
+        return Regex("(?:x\\.com|twitter\\.com)/(?:[^/?#]+/)?status(?:es)?/(\\d+)", RegexOption.IGNORE_CASE)
+            .find(url)
+            ?.groupValues
+            ?.get(1)
+    }
+
+    /**
+     * Extrai vídeo público do X.com / Twitter SEM necessidade de login ou cookies,
+     * usando 3 APIs públicas em cascata: FxTwitter -> VxTwitter -> Twitter Syndication.
+     */
+    suspend fun fetchXFallback(url: String): InstagramEmbedMedia? = withContext(Dispatchers.IO) {
+        val tweetId = extractXTweetId(url) ?: return@withContext null
+
+        // Camada 1: FxTwitter public API (retorna MP4 direto de video.twimg.com)
+        fetchXViaFxTwitter(tweetId)?.let { return@withContext it }
+
+        // Camada 2: VxTwitter public API
+        fetchXViaVxTwitter(tweetId)?.let { return@withContext it }
+
+        // Camada 3: Twitter Syndication API oficial (usada em embeds públicos)
+        fetchXViaSyndication(tweetId)?.let { return@withContext it }
+
+        null
+    }
+
+    private fun fetchXViaFxTwitter(tweetId: String): InstagramEmbedMedia? {
+        return runCatching {
+            val conn = (URL("https://api.fxtwitter.com/status/$tweetId").openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 10000
+                readTimeout = 12000
+                setRequestProperty("User-Agent", "BaixaTube/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@runCatching null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+
+            val root = JSONObject(body)
+            val tweet = root.optJSONObject("tweet") ?: return@runCatching null
+            val media = tweet.optJSONObject("media") ?: return@runCatching null
+            val videos = media.optJSONArray("videos") ?: return@runCatching null
+            if (videos.length() == 0) return@runCatching null
+
+            val firstVideo = videos.optJSONObject(0) ?: return@runCatching null
+            val videoUrl = firstVideo.optString("url", "").takeIf { it.startsWith("http") }
+                ?: return@runCatching null
+            val thumbUrl = firstVideo.optString("thumbnail_url", "")
+            val author = tweet.optJSONObject("author")?.optString("screen_name", "")
+                ?.ifBlank { "X" } ?: "X"
+            val text = tweet.optString("text", "")
+                .lineSequence()
+                .firstOrNull()
+                ?.trim()
+                ?.take(70)
+                ?.ifBlank { null }
+
+            InstagramEmbedMedia(
+                videoUrl = videoUrl,
+                thumbnailUrl = thumbUrl,
+                title = text ?: "Vídeo X ($tweetId)",
+                author = "@$author"
+            )
+        }.getOrNull()
+    }
+
+    private fun fetchXViaVxTwitter(tweetId: String): InstagramEmbedMedia? {
+        return runCatching {
+            val conn = (URL("https://api.vxtwitter.com/Twitter/status/$tweetId").openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 10000
+                readTimeout = 12000
+                setRequestProperty("User-Agent", "BaixaTube/1.0")
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@runCatching null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+
+            val root = JSONObject(body)
+            val mediaArr = root.optJSONArray("media_extended") ?: return@runCatching null
+            var videoUrl: String? = null
+            var thumbUrl = ""
+            for (i in 0 until mediaArr.length()) {
+                val item = mediaArr.optJSONObject(i) ?: continue
+                val type = item.optString("type", "")
+                if (type == "video" || type == "gif") {
+                    val candidate = item.optString("url", "")
+                    if (candidate.startsWith("http")) {
+                        videoUrl = candidate
+                        thumbUrl = item.optString("thumbnail_url", "")
+                        break
+                    }
+                }
+            }
+            if (videoUrl == null) return@runCatching null
+
+            val author = root.optString("user_screen_name", "").ifBlank { "X" }
+            val text = root.optString("text", "")
+                .lineSequence()
+                .firstOrNull()
+                ?.trim()
+                ?.take(70)
+                ?.ifBlank { null }
+
+            InstagramEmbedMedia(
+                videoUrl = videoUrl,
+                thumbnailUrl = thumbUrl,
+                title = text ?: "Vídeo X ($tweetId)",
+                author = "@$author"
+            )
+        }.getOrNull()
+    }
+
+    private fun fetchXViaSyndication(tweetId: String): InstagramEmbedMedia? {
+        return runCatching {
+            val endpoint = "https://cdn.syndication.twimg.com/tweet-result?id=$tweetId&lang=pt&token=a"
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                instanceFollowRedirects = true
+                connectTimeout = 10000
+                readTimeout = 12000
+                setRequestProperty("User-Agent", desktopUserAgent)
+                setRequestProperty("Accept", "application/json")
+            }
+            if (conn.responseCode !in 200..299) {
+                conn.disconnect()
+                return@runCatching null
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+
+            val root = JSONObject(body)
+            val videoObj = root.optJSONObject("video") ?: return@runCatching null
+            val variants = videoObj.optJSONArray("variants") ?: return@runCatching null
+            var bestMp4Url: String? = null
+            for (i in 0 until variants.length()) {
+                val v = variants.optJSONObject(i) ?: continue
+                val type = v.optString("type", "")
+                val src = v.optString("src", "")
+                if (type.contains("mp4", ignoreCase = true) && src.startsWith("http")) {
+                    bestMp4Url = src
+                }
+            }
+            if (bestMp4Url == null) return@runCatching null
+
+            val thumbUrl = videoObj.optString("poster", "")
+            val author = root.optJSONObject("user")?.optString("screen_name", "")
+                ?.ifBlank { "X" } ?: "X"
+            val text = root.optString("text", "")
+                .lineSequence()
+                .firstOrNull()
+                ?.trim()
+                ?.take(70)
+                ?.ifBlank { null }
+
+            InstagramEmbedMedia(
+                videoUrl = bestMp4Url,
+                thumbnailUrl = thumbUrl,
+                title = text ?: "Vídeo X ($tweetId)",
+                author = "@$author"
+            )
+        }.getOrNull()
+    }
+
     suspend fun tryAutoUpdateOnce(): Boolean = withContext(Dispatchers.IO) {
         updateMutex.withLock {
             if (autoUpdatedThisSession) return@withContext false
@@ -367,6 +551,19 @@ class ExtractorRepository @Inject constructor(
                     availableQualities = heights
                 )
             } catch (ytErr: Exception) {
+                if (isXUrl(cleanUrl)) {
+                    val xFallback = fetchXFallback(cleanUrl)
+                    if (xFallback != null) {
+                        return@runCatching MediaMetadata(
+                            url = cleanUrl,
+                            title = xFallback.title,
+                            author = xFallback.author,
+                            thumbnailUrl = xFallback.thumbnailUrl,
+                            durationSeconds = 0L,
+                            availableQualities = listOf(1080, 720)
+                        )
+                    }
+                }
                 if (isInstagramUrl(cleanUrl)) {
                     val fallback = fetchInstagramEmbedFallback(cleanUrl)
                     if (fallback != null) {

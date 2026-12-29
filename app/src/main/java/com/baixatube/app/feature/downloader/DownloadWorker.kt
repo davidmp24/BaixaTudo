@@ -134,10 +134,14 @@ class DownloadWorker @AssistedInject constructor(
                                 ?: error("Arquivo MP3 não foi gerado após conversão.")
                             savedAudioPath = mediaStoreHelper.saveAudioToPublic(mp3File, safeName, "BaixaTube")
                         } catch (ytErr: Exception) {
-                            if (isStopped || !extractorRepository.isInstagramUrl(cleanUrl)) throw ytErr
-                            val embed = extractorRepository.fetchInstagramEmbedFallback(cleanUrl) ?: throw ytErr
+                            if (isStopped) throw ytErr
+                            val fallback = when {
+                                extractorRepository.isXUrl(cleanUrl) -> extractorRepository.fetchXFallback(cleanUrl)
+                                extractorRepository.isInstagramUrl(cleanUrl) -> extractorRepository.fetchInstagramEmbedFallback(cleanUrl)
+                                else -> null
+                            } ?: throw ytErr
                             val tempMp4 = File(workDir, "$safeName.mp4")
-                            downloadDirectFile(embed.videoUrl, tempMp4, refererUrl = cleanUrl) { pct ->
+                            downloadDirectFile(fallback.videoUrl, tempMp4, refererUrl = cleanUrl) { pct ->
                                 progressScope.launch {
                                     downloadDao.updateProgress(taskId, DownloadStatus.CONVERTING_MP3, (15 + pct * 0.55f).toInt())
                                 }
@@ -147,7 +151,7 @@ class DownloadWorker @AssistedInject constructor(
                                 videoFile = tempMp4,
                                 outputMp3 = tempMp3,
                                 title = title,
-                                artist = author.ifBlank { embed.author },
+                                artist = author.ifBlank { fallback.author },
                                 bitrateKbps = mp3Bitrate
                             ).getOrThrow()
                             savedAudioPath = mediaStoreHelper.saveAudioToPublic(tempMp3, safeName, "BaixaTube")
@@ -203,10 +207,14 @@ class DownloadWorker @AssistedInject constructor(
                                     it.extension.equals("webm", ignoreCase = true)
                             } ?: error("Arquivo de vídeo não encontrado após o download.")
                         } catch (ytErr: Exception) {
-                            if (isStopped || !extractorRepository.isInstagramUrl(cleanUrl)) throw ytErr
-                            val embed = extractorRepository.fetchInstagramEmbedFallback(cleanUrl) ?: throw ytErr
+                            if (isStopped) throw ytErr
+                            val fallback = when {
+                                extractorRepository.isXUrl(cleanUrl) -> extractorRepository.fetchXFallback(cleanUrl)
+                                extractorRepository.isInstagramUrl(cleanUrl) -> extractorRepository.fetchInstagramEmbedFallback(cleanUrl)
+                                else -> null
+                            } ?: throw ytErr
                             val tempMp4 = File(workDir, "$safeName.mp4")
-                            downloadDirectFile(embed.videoUrl, tempMp4, refererUrl = cleanUrl) { pct ->
+                            downloadDirectFile(fallback.videoUrl, tempMp4, refererUrl = cleanUrl) { pct ->
                                 val scaled = (10 + (pct / 100f) * (maxVideoProgress - 10)).toInt()
                                 progressScope.launch {
                                     downloadDao.updateProgress(taskId, DownloadStatus.DOWNLOADING_VIDEO, scaled)

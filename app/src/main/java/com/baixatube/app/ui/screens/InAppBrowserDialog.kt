@@ -1,11 +1,13 @@
 package com.baixatube.app.ui.screens
 
 import android.annotation.SuppressLint
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.horizontalScroll
@@ -14,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Public
@@ -46,7 +49,7 @@ private val QUICK_NETWORKS = listOf(
     QuickNetworkLink("TikTok", "https://www.tiktok.com/"),
     QuickNetworkLink("Facebook", "https://m.facebook.com/"),
     QuickNetworkLink("YouTube", "https://m.youtube.com/"),
-    QuickNetworkLink("X", "https://x.com/")
+    QuickNetworkLink("X", "https://x.com/i/flow/login")
 )
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -59,15 +62,26 @@ fun InAppBrowserDialog(
     onExtractCurrentPage: (pageUrl: String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var currentUrl by remember { mutableStateOf(initialUrl.ifBlank { "https://www.instagram.com/" }) }
+    val startUrl = remember(initialUrl) {
+        initialUrl.trim().ifBlank { "https://www.instagram.com/" }
+    }
+    var currentUrl by remember { mutableStateOf(startUrl) }
     var pageTitle by remember { mutableStateOf("Navegador BaixaTube") }
     var pageThumb by remember { mutableStateOf("") }
     var loadProgress by remember { mutableIntStateOf(0) }
     var sniffedMediaUrl by remember { mutableStateOf<String?>(null) }
+    var showNetworkShortcuts by remember { mutableStateOf(initialUrl.isBlank()) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
-    val startUrl = remember(initialUrl) {
-        initialUrl.trim().ifBlank { "https://www.instagram.com/" }
+    DisposableEffect(Unit) {
+        onDispose {
+            onSyncCookies()
+            runCatching {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+            }
+            webViewRef = null
+        }
     }
 
     Dialog(
@@ -75,106 +89,127 @@ fun InAppBrowserDialog(
             onSyncCookies()
             onDismiss()
         },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.97f)
-                .fillMaxHeight(0.92f),
-            shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surface
+                .fillMaxSize()
+                .systemBarsPadding()
+                .imePadding(),
+            color = MaterialTheme.colorScheme.background
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Barra superior de navegação
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    IconButton(
-                        onClick = {
-                            val wv = webViewRef
-                            if (wv != null && wv.canGoBack()) {
-                                wv.goBack()
-                            }
-                        },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Voltar",
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = pageTitle.ifBlank { "Navegador BaixaTube" },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = currentUrl,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { webViewRef?.reload() },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Refresh,
-                            contentDescription = "Recarregar",
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = {
-                            onSyncCookies()
-                            onDismiss()
-                        },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Fechar",
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-
-                // Atalhos rápidos para login/navegação nas redes
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    QUICK_NETWORKS.forEach { net ->
-                        AssistChip(
-                            onClick = {
-                                sniffedMediaUrl = null
-                                currentUrl = net.url
-                                webViewRef?.loadUrl(net.url)
-                            },
-                            shape = RoundedCornerShape(12.dp),
-                            label = {
-                                Text(
-                                    text = net.label,
-                                    style = MaterialTheme.typography.labelSmall
+                // Barra superior compacta para maximizar área útil do site e campos de login
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    val wv = webViewRef
+                                    if (wv != null && wv.canGoBack()) {
+                                        wv.goBack()
+                                    }
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Voltar",
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
-                        )
+
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = pageTitle.ifBlank { "Navegador BaixaTube" },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = currentUrl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { showNetworkShortcuts = !showNetworkShortcuts },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Apps,
+                                    contentDescription = "Atalhos de redes",
+                                    tint = if (showNetworkShortcuts) AccentTeal else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            IconButton(
+                                onClick = { webViewRef?.reload() },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Recarregar",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    onSyncCookies()
+                                    onDismiss()
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Fechar",
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        if (showNetworkShortcuts) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                QUICK_NETWORKS.forEach { net ->
+                                    AssistChip(
+                                        onClick = {
+                                            sniffedMediaUrl = null
+                                            currentUrl = net.url
+                                            showNetworkShortcuts = false
+                                            webViewRef?.loadUrl(net.url)
+                                        },
+                                        shape = RoundedCornerShape(12.dp),
+                                        label = {
+                                            Text(
+                                                text = net.label,
+                                                style = MaterialTheme.typography.labelSmall
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -190,7 +225,7 @@ fun InAppBrowserDialog(
                     HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                 }
 
-                // WebView real com CookieManager persistente + Sniffer de Mídia
+                // WebView responsivo em tela cheia com viewport real + Sniffer de Mídia
                 AndroidView(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -198,14 +233,32 @@ fun InAppBrowserDialog(
                     factory = { ctx ->
                         WebView(ctx).apply {
                             webViewRef = this
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                            isFocusable = true
+                            isFocusableInTouchMode = true
+
                             val cookieManager = CookieManager.getInstance()
                             cookieManager.setAcceptCookie(true)
                             cookieManager.setAcceptThirdPartyCookies(this, true)
 
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.mediaPlaybackRequiresUserGesture = false
-                            settings.userAgentString = userAgent
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                                textZoom = 100
+                                setSupportZoom(true)
+                                builtInZoomControls = true
+                                displayZoomControls = false
+                                javaScriptCanOpenWindowsAutomatically = true
+                                setSupportMultipleWindows(false)
+                                mediaPlaybackRequiresUserGesture = false
+                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                userAgentString = userAgent
+                            }
 
                             addJavascriptInterface(
                                 object {
@@ -240,6 +293,16 @@ fun InAppBrowserDialog(
                             }
 
                             webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?
+                                ): Boolean {
+                                    val target = request?.url?.toString().orEmpty()
+                                    // Mantém HTTP/HTTPS dentro do WebView e bloqueia deep-links (intent://, twitter://, etc.)
+                                    return !(target.startsWith("http://", ignoreCase = true) ||
+                                        target.startsWith("https://", ignoreCase = true))
+                                }
+
                                 override fun shouldInterceptRequest(
                                     view: WebView?,
                                     request: WebResourceRequest?
@@ -247,7 +310,6 @@ fun InAppBrowserDialog(
                                     val reqUrl = request?.url?.toString().orEmpty()
                                     if (isSniffableNetworkVideoUrl(reqUrl)) {
                                         view?.post {
-                                            // Prefere MP4 completo sobre M3U8 quando já encontrado
                                             val current = sniffedMediaUrl
                                             val isNewMp4 = reqUrl.contains(".mp4", ignoreCase = true)
                                             val isCurrentMp4 = current?.contains(".mp4", ignoreCase = true) == true
@@ -290,69 +352,74 @@ fun InAppBrowserDialog(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
-                // Barra inferior de ações (Sniffer + Extração via página autenticada)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val detected = sniffedMediaUrl
-                    if (detected != null) {
-                        Button(
+                // Barra inferior compacta para não espremer os campos de login quando o teclado abre
+                Surface(color = MaterialTheme.colorScheme.surface) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val detected = sniffedMediaUrl
+                        if (detected != null) {
+                            Button(
+                                onClick = {
+                                    onSyncCookies()
+                                    onDownloadSniffedMedia(
+                                        SniffedMedia(
+                                            mediaUrl = detected,
+                                            pageUrl = currentUrl,
+                                            title = pageTitle.ifBlank { "Vídeo do Navegador" },
+                                            thumbnailUrl = pageThumb
+                                        )
+                                    )
+                                },
+                                modifier = Modifier.weight(1.3f),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = AccentTeal,
+                                    contentColor = Color.Black
+                                ),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Download,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "Baixar Vídeo",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        OutlinedButton(
                             onClick = {
                                 onSyncCookies()
-                                onDownloadSniffedMedia(
-                                    SniffedMedia(
-                                        mediaUrl = detected,
-                                        pageUrl = currentUrl,
-                                        title = pageTitle.ifBlank { "Vídeo do Navegador" },
-                                        thumbnailUrl = pageThumb
-                                    )
-                                )
+                                webViewRef?.evaluateJavascript(DOM_SNIFFER_JS, null)
+                                onExtractCurrentPage(currentUrl)
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = AccentTeal,
-                                contentColor = Color.Black
-                            )
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Download,
+                                imageVector = Icons.Default.Public,
                                 contentDescription = null,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
-                            Spacer(Modifier.width(8.dp))
+                            Spacer(Modifier.width(6.dp))
                             Text(
-                                text = "Vídeo detectado • Baixar Agora",
-                                fontWeight = FontWeight.SemiBold
+                                text = if (detected != null) "Usar Link" else "Extrair esta página",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
-                    } else {
-                        Text(
-                            text = "Faça login na rede social ou dê play no vídeo para capturar automaticamente.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            onSyncCookies()
-                            webViewRef?.evaluateJavascript(DOM_SNIFFER_JS, null)
-                            onExtractCurrentPage(currentUrl)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Public,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        Text("Extrair link desta página (com cookies)")
                     }
                 }
             }
@@ -370,7 +437,6 @@ private fun isSniffableNetworkVideoUrl(url: String): Boolean {
     if (!url.startsWith("http", ignoreCase = true)) return false
     val lower = url.lowercase()
 
-    // Ignora assets estáticos comuns e trackers
     if (lower.endsWith(".js") || lower.endsWith(".css") || lower.endsWith(".png") ||
         lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp") ||
         lower.endsWith(".svg") || lower.endsWith(".woff2") || lower.contains("doubleclick") ||
@@ -379,12 +445,10 @@ private fun isSniffableNetworkVideoUrl(url: String): Boolean {
         return false
     }
 
-    // Ignora segmentos DASH/range parciais do Instagram/Facebook que quebram download único
     if (lower.contains("bytestart=") || lower.contains("byteend=") || lower.contains("init.mp4")) {
         return false
     }
 
-    // Não intercepta googlevideo DASH separado do YouTube (yt-dlp + cookies é melhor para YouTube)
     if (lower.contains("googlevideo.com")) {
         return false
     }
